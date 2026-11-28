@@ -1,7 +1,5 @@
 name: Patch Cerulean APK
 
-# Takes the official Cerulean release APK, replaces only the ModImporter classes with the ones compiled from this
-# repository's android/.../ModImporter.java, and signs the result. No full project build is needed.
 on:
   workflow_dispatch:
     inputs:
@@ -29,11 +27,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p orig
-          if [ -n "${{ inputs.release_tag }}" ]; then
-            gh release download "${{ inputs.release_tag }}" --repo "${{ inputs.upstream_repo }}" --pattern '*.apk' --dir orig
-          else
-            gh release download --repo "${{ inputs.upstream_repo }}" --pattern '*.apk' --dir orig
+          echo "Releases of ${{ inputs.upstream_repo }}:"
+          gh release list --repo "${{ inputs.upstream_repo }}" --limit 10
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG=$(gh release list --repo "${{ inputs.upstream_repo }}" --limit 1 --json tagName --jq '.[0].tagName')
           fi
+          test -n "$TAG" || { echo "No releases found in ${{ inputs.upstream_repo }}"; exit 1; }
+          echo "Using tag: $TAG"
+          gh release download "$TAG" --repo "${{ inputs.upstream_repo }}" --pattern '*.apk' --dir orig
           ls -l orig
           test "$(ls orig/*.apk | wc -l)" -eq 1 || { echo "Expected exactly one .apk in the release"; exit 1; }
 
@@ -106,4 +108,3 @@ jobs:
         with:
           name: Cerulean-patched
           path: Cerulean-patched.apk
-          
