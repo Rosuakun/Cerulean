@@ -21,7 +21,11 @@ extern "C" {
 #endif
 
 #define RT_BUNDLE_ID "com.peiikai.lasrecomp"  // (data folder on macOS / Linux: kept)
+#ifdef __ANDROID__
+#define RT_APP_NAME "Cerulean"                // messages
+#else
 #define RT_APP_NAME "Let's Go Recomp"         // window title, messages, the launcher
+#endif
 #define RT_APP_VERSION "0.7.6"                // the release (Makefile `dist` names the zip after it)
 
 void rt_paths_init(void);         // first thing in main(), after plat_init

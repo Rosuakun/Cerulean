@@ -62,7 +62,8 @@ You can also set the whole game to 30 fps in the sidebar, which uses less power.
   (off by default), mods, GPU drivers and the diagnostic log.
 - **Mods:** import the Polished Pikachu ROM hack from the sidebar. It plays with its own save file.
 - **GPU drivers:** import a Turnip driver package. A driver is native code, so only use ones you trust.
-- **Local wireless over Wi-Fi** (experimental): it has not been tested between two devices.
+- **Local wireless over Wi-Fi** (experimental): it has not been tested between two devices. Online features don't work;
+  Mystery Gift can stay on "Connecting" until you restart the game.
 - **Shader preparation:** setup prepares many of the game's shaders ahead of time. Expect some pop-in and short
   stutters the first time you see something; they shrink from the second launch.
 

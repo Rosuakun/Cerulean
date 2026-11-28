@@ -11,8 +11,7 @@ the tested build), on a Windows PC:
 
 ## What you need
 
-- **Python 3.11 or newer** (python.org; the `py` launcher). The generator may need extra Python modules. The tool tells
-  you which one is missing before it starts, and installs nothing itself.
+- **Python 3.11 or newer** (python.org; the `py` launcher). No extra Python modules are needed.
 - **Android NDK** (free, from Google). Install it with Android Studio's SDK Manager (SDK Tools, "NDK (Side by side)"),
   or unpack the Windows zip from https://developer.android.com/ndk/downloads. The tool looks in `ANDROID_NDK_HOME`,
   `ANDROID_NDK_ROOT` and the Android SDK's `ndk\` folder. Otherwise, pass `--ndk <folder>`. It was tested with r30.
@@ -48,6 +47,8 @@ Open the Cerulean app once first, so that it creates its storage folder. Then do
   `/sdcard/Android/data/dev.lgpe.port/files/games/<pikachu|eevee>/`.
 - copy the `pikachu` or `eevee` folder into `Android/data/dev.lgpe.port/files/games/` on the device yourself, with a
   USB file transfer or `adb push`.
+
+You can also copy the folder anywhere on the device and pick it in the app as a **PC package**.
 
 The game then shows up as installed in the app's game picker.
 

@@ -1,7 +1,6 @@
 # Fim de linha: LF em tudo (os scripts bash quebram com CRLF), CRLF nos .bat do Windows
-* text=auto eol=lf
-*.bat text eol=crlf
-*.ps1 text eol=crlf
+# (Cerulean: every file byte for byte - the game library id hashes source bytes; see ../.gitattributes)
+* -text
 *.png binary
 *.ico binary
 *.icns binary
