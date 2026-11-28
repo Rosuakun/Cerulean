@@ -1,0 +1,108 @@
+name: Patch Cerulean APK
+
+# Takes the official Cerulean release APK, replaces only the ModImporter classes with the ones compiled from this
+# repository's android/.../ModImporter.java, and signs the result. No full project build is needed.
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: "owner/repo that publishes the official Cerulean APK in its Releases"
+        required: true
+      release_tag:
+        description: "Release tag to patch (empty = latest)"
+        required: false
+        default: ""
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Download the official APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p orig
+          if [ -n "${{ inputs.release_tag }}" ]; then
+            gh release download "${{ inputs.release_tag }}" --repo "${{ inputs.upstream_repo }}" --pattern '*.apk' --dir orig
+          else
+            gh release download --repo "${{ inputs.upstream_repo }}" --pattern '*.apk' --dir orig
+          fi
+          ls -l orig
+          test "$(ls orig/*.apk | wc -l)" -eq 1 || { echo "Expected exactly one .apk in the release"; exit 1; }
+
+      - name: Find the Android SDK tools
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          JAR=$(ls -d "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)
+          echo "BT=$BT" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$JAR" >> "$GITHUB_ENV"
+          echo "build-tools: $BT"
+          echo "android.jar: $JAR"
+
+      - name: Compile ModImporter to a dex
+        run: |
+          SRC=android/app/src/main/java/dev/lgpe/port/ModImporter.java
+          test -f "$SRC" || { echo "Missing $SRC"; exit 1; }
+          mkdir -p cls dexout
+          javac --release 17 -cp "$ANDROID_JAR" -d cls "$SRC"
+          find cls -name '*.class' | tee classes.txt
+          "$BT/d8" --release --min-api 33 --lib "$ANDROID_JAR" --output dexout $(cat classes.txt)
+          ls -l dexout
+
+      - name: Put the patched dex first in the APK
+        run: |
+          python3 - <<'PY'
+          import glob, re, zipfile
+          src = glob.glob("orig/*.apk")[0]
+          patch = open("dexout/classes.dex", "rb").read()
+          sig = re.compile(r"^META-INF/[^/]+\.(SF|RSA|DSA|EC)$|^META-INF/MANIFEST\.MF$", re.I)
+          def dexnum(n):
+              m = re.fullmatch(r"classes(\d*)\.dex", n)
+              return (int(m.group(1)) if m.group(1) else 1) if m else None
+          with zipfile.ZipFile(src) as zin, zipfile.ZipFile("unsigned.apk", "w") as zout:
+              zout.writestr(zipfile.ZipInfo("classes.dex"), patch, zipfile.ZIP_DEFLATED)
+              for info in zin.infolist():
+                  if info.is_dir() or sig.match(info.filename):
+                      continue
+                  name = info.filename
+                  k = dexnum(name)
+                  if k is not None:
+                      name = "classes%d.dex" % (k + 1)
+                  ni = zipfile.ZipInfo(name, date_time=info.date_time)
+                  ni.compress_type = info.compress_type
+                  ni.external_attr = info.external_attr
+                  zout.writestr(ni, zin.read(info))
+          with zipfile.ZipFile("unsigned.apk") as z:
+              print([n for n in z.namelist() if n.endswith(".dex")])
+          PY
+
+      - name: Sign
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > ks.jks
+            PASS="$KEYSTORE_PASS"
+          else
+            PASS="cerulean-patched"
+            keytool -genkeypair -keystore ks.jks -storepass "$PASS" -keypass "$PASS" -alias key \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Cerulean patched"
+          fi
+          "$BT/zipalign" -f -p 4 unsigned.apk aligned.apk
+          "$BT/apksigner" sign --ks ks.jks --ks-pass "pass:$PASS" --key-pass "pass:$PASS" \
+            --out Cerulean-patched.apk aligned.apk
+          "$BT/apksigner" verify --verbose Cerulean-patched.apk | head -5
+          ls -l Cerulean-patched.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cerulean-patched
+          path: Cerulean-patched.apk
