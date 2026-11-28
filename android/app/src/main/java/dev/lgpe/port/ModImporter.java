@@ -1,4 +1,3 @@
-
 package dev.lgpe.port;
 
 import android.content.Context;
@@ -112,7 +111,12 @@ final class ModImporter {
     }
 
     static Result importZip(Context ctx, Uri uri, boolean pikachu) {
-        String filename = uri.getLastPathSegment();
+        String filename = null;
+        try (android.database.Cursor c = ctx.getContentResolver().query(
+                 uri, new String[] {android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) filename = c.getString(0);
+        } catch (RuntimeException ignored) { }
+        if (filename == null || filename.trim().isEmpty()) filename = uri.getLastPathSegment();
         if (filename == null || filename.trim().isEmpty()) filename = "mod.zip";
         final String zipName = filename;
         return importFrom(ctx, () -> ctx.getContentResolver().openInputStream(uri), pikachu, zipName);
@@ -205,7 +209,8 @@ final class ModImporter {
             }
         }
 
-        if (known == null) {
+        boolean generic = known == null;
+        if (generic) {
             String name = filename.replaceAll("(?i)\\.zip$", "");
             String id = sanitizeId(filename);
 
@@ -219,7 +224,7 @@ final class ModImporter {
         }
 
         // Required files are only enforced for recognized mods.
-        if (!known.id.equals(sanitizeId(filename))) {
+        if (!generic) {
             for (String req : known.required) {
                 if (!files.contains(req))
                     return fail(known.name + ": " + req + " is missing. The archive may be incomplete.");
@@ -264,15 +269,18 @@ final class ModImporter {
                 count++;
             }
 
-            Properties p = new Properties();
-            p.setProperty("name", known.name);
-            p.setProperty("author", known.author);
-            p.setProperty("summary", known.summary);
-            p.setProperty("game", pikachu ? "pikachu" : "eevee");
-
-            try (OutputStream os = new FileOutputStream(new File(tmp, INFO_FILE))) {
-                p.store(new java.io.OutputStreamWriter(os, java.nio.charset.StandardCharsets.UTF_8),
-                        "Cerulean mod");
+            // A generic mod (a translation, textures) gets no info file: the runtime treats a mod folder with
+            // cerulean-mod.properties as a data hack with its own save file (runtime/mods.c: mods_save_tag).
+            if (!generic) {
+                Properties p = new Properties();
+                p.setProperty("name", known.name);
+                p.setProperty("author", known.author);
+                p.setProperty("summary", known.summary);
+                p.setProperty("game", pikachu ? "pikachu" : "eevee");
+                try (OutputStream os = new FileOutputStream(new File(tmp, INFO_FILE))) {
+                    p.store(new java.io.OutputStreamWriter(os, java.nio.charset.StandardCharsets.UTF_8),
+                            "Cerulean mod");
+                }
             }
 
         } catch (IOException e) {
