@@ -1,4 +1,4 @@
-<h1 align="center">Cerulean</h1>
+<p align="center"><img src="docs/screenshots/cerulean-banner.png" alt="Cerulean" width="800"></p>
 
 <p align="center"><b>Pokémon: Let's Go, Pikachu!, rebuilt to run natively on Android, including traditional wild battle and catching mechanics.</b></p>
 
