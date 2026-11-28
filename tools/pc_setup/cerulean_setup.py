@@ -345,9 +345,12 @@ def push(package, title, adb, serial):
         if subprocess.run([str(adb), '-s', serial, *args], env=env).returncode:
             raise SetupError(f'adb {args[0]} failed')
     step(f'Copying the package to {serial}:{dest}')
-    adb_run('shell', f'rm -rf "{dest}/exefs" "{dest}/lasgame.so" "{dest}/lasgame.so.id" && mkdir -p "{dest}"')
-    for name in ('exefs', 'romfs.bin', 'lasgame.so.id', 'lasgame.so'):  # (lasgame.so last: the picker waits for it)
-        adb_run('push', str(package / name), f'{dest}/{name}' if name != 'exefs' else f'{dest}/')
+    # The folders are made by the shell and the files pushed one by one: `adb push` of a folder fails under the app's
+    # storage on Android 13 ("secure_mkdirs failed: Operation not permitted").
+    adb_run('shell', f'rm -rf "{dest}/exefs" "{dest}/lasgame.so" "{dest}/lasgame.so.id" && mkdir -p "{dest}/exefs"')
+    files = [f'exefs/{f.name}' for f in sorted((package / 'exefs').iterdir()) if f.is_file()]
+    for name in (*files, 'romfs.bin', 'lasgame.so.id', 'lasgame.so'):  # (lasgame.so last: the picker waits for it)
+        adb_run('push', str(package / name), f'{dest}/{name}')
 
 
 def main():
