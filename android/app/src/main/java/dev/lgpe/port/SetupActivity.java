@@ -45,13 +45,16 @@ import java.util.Locale;
  */
 public final class SetupActivity extends Activity {
     static final String EXTRA_TITLE = "title", EXTRA_UPDATE = "update";
-    private static final int PICK_PACKAGE = 1, PICK_KEYS = 2, PICK_TITLE_KEYS = 3, PICK_FOLDER = 4, PICK_PC = 5;
-    private enum Screen { CHOOSE, PACKAGE, FOLDER, UPDATE, RUNNING, DONE, FAILED }
+    private static final int PICK_PACKAGE = 1, PICK_KEYS = 2, PICK_TITLE_KEYS = 3, PICK_FOLDER = 4, PICK_PC = 5,
+                             EXPORT_SAVE = 6, IMPORT_SAVE = 7;
+    private enum Screen { CHOOSE, PACKAGE, FOLDER, UPDATE, SAVES, RUNNING, DONE, FAILED }
 
     private Screen screen;
     private String title;  // pikachu / eevee
     private Uri pkg, keys, titleKeys, folder;
     private boolean pcPackage, mali;
+    private Screen savesFrom = Screen.CHOOSE;  // where "Save data" was opened
+    private String saveMessage;  // the last export's or import's result
     private LinearLayout column;
     private TextView heading, banner, stepText, detail;
     private ProgressBar bar;
@@ -141,8 +144,8 @@ public final class SetupActivity extends Activity {
         bar = null;
         heading = text(name(title), 30, true);
         column.addView(heading);
-        banner = text("This device has an Arm Mali GPU. Mali GPUs are not supported: the game may not start, or may "
-                      + "show broken graphics. You can still set it up and try.", 15, false);
+        banner = text("This device has an Arm Mali GPU. Mali support is preliminary: expect bugs. You can still set "
+                      + "it up and play.", 15, false);
         banner.setBackground(rounded(0xE6A84300, 0, dp(14)));
         banner.setPadding(dp(16), dp(12), dp(16), dp(12));
         banner.setVisibility(mali ? View.VISIBLE : View.GONE);
@@ -154,6 +157,7 @@ public final class SetupActivity extends Activity {
                 first = button("Game file (XCI or NSP)", "Your own dump, with your console's prod.keys", v -> show(Screen.PACKAGE));
                 button("Extracted folder", "A folder with exefs and romfs (or romfs.bin)", v -> pickFolder(false));
                 button("PC package", "A folder made by the Cerulean PC tool", v -> pickFolder(true));
+                button("Save data", "Export or import your save", v -> showSaves());
                 button("Back", null, v -> leave());
                 break;
             case PACKAGE:
@@ -180,8 +184,22 @@ public final class SetupActivity extends Activity {
                                     + "needed and precompiles the shaders. Your saves stay as they are.", 16, false), margins(dp(10), dp(6)));
                 first = button("Update", "A few minutes, longer if the game code is rebuilt", v -> start("update"));
                 button("Set up from scratch", null, v -> show(Screen.CHOOSE));
+                button("Save data", "Export or import your save", v -> showSaves());
                 button("Back", null, v -> leave());
                 break;
+            case SAVES: {
+                boolean exists = SaveTransfer.file(this, title).isFile();
+                String mod = SaveTransfer.saveMod(this);
+                column.addView(text((mod != null ? "The save of the mod that is on (" + mod + ")" : "Your save")
+                                    + (exists ? "" : ": none yet"), 18, false), margins(dp(10), dp(6)));
+                if (saveMessage != null) column.addView(text(saveMessage, 16, true), margins(dp(4), dp(8)));
+                Button export = button("Export save", "Copy savedata.bin to a place you choose", v -> pickSave(true));
+                export.setEnabled(exists);
+                Button load = button("Import save", "Use a savedata.bin from this device", v -> pickSave(false));
+                first = exists ? export : load;
+                button("Back", null, v -> show(savesFrom));
+                break;
+            }
             case RUNNING:
                 stepText = text("", 20, true);
                 column.addView(stepText, margins(dp(18), dp(8)));
@@ -240,6 +258,61 @@ public final class SetupActivity extends Activity {
         handler.postDelayed(poll, 500);
     }
 
+    // ------------------------------------------------------------------ save data (SaveTransfer)
+    private void showSaves() {
+        savesFrom = screen;
+        saveMessage = null;
+        show(Screen.SAVES);
+    }
+
+    private void pickSave(boolean export) {
+        Intent i = new Intent(export ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType(export ? "application/octet-stream" : "*/*");
+        if (export) i.putExtra(Intent.EXTRA_TITLE, title + "-savedata.bin");
+        try {
+            startActivityForResult(i, export ? EXPORT_SAVE : IMPORT_SAVE);
+        } catch (android.content.ActivityNotFoundException e) {
+            saveMessage = "No file picker on this device.";
+            show(Screen.SAVES);
+        }
+    }
+
+    private interface SaveJob { String run() throws Exception; }
+
+    /** Runs a save's file I/O off the UI thread; what it returns (or why it failed) shows on the save screen. */
+    private void saveJob(String failed, SaveJob job) {
+        new Thread(() -> {
+            String result;
+            try {
+                result = job.run();
+            } catch (Exception e) {
+                android.util.Log.w("LGPE", "save: " + e);
+                result = failed + "\n" + e.getMessage();
+            }
+            String message = result;
+            runOnUiThread(() -> {
+                if (isDestroyed() || message == null) return;
+                saveMessage = message;
+                if (screen == Screen.SAVES) show(Screen.SAVES);
+            });
+        }, "lgpe-save").start();
+    }
+
+    private void confirmImport(byte[] data) {
+        if (isFinishing() || isDestroyed()) return;
+        new AlertDialog.Builder(this)
+            .setTitle("Replace the save?")
+            .setMessage(name(title) + " will use the imported save in place of the current one, if there is one. "
+                        + "To keep the current save, cancel and export it first.")
+            .setPositiveButton("Import", (d, w) -> saveJob("Import failed.", () -> {
+                SaveTransfer.write(this, title, data);
+                return "Save imported.";
+            }))
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
     // ------------------------------------------------------------------ actions
     private void pick(int code, boolean tree) {
         Intent i = new Intent(tree ? Intent.ACTION_OPEN_DOCUMENT_TREE : Intent.ACTION_OPEN_DOCUMENT);
@@ -265,6 +338,20 @@ public final class SetupActivity extends Activity {
         super.onActivityResult(code, result, data);
         Uri u = result == RESULT_OK && data != null ? data.getData() : null;
         if (u == null) return;
+        if (code == EXPORT_SAVE || code == IMPORT_SAVE) {  // (read or written at once: no lasting permission)
+            screen = Screen.SAVES;
+            saveMessage = null;
+            if (code == EXPORT_SAVE) saveJob("Export failed.", () -> {
+                SaveTransfer.exportTo(this, title, u);
+                return "Save exported.";
+            });
+            else saveJob("Import failed.", () -> {
+                byte[] picked = SaveTransfer.read(this, u);
+                runOnUiThread(() -> confirmImport(picked));
+                return null;
+            });
+            return;
+        }
         try {
             // (kept across the setup process and a restart of this screen; SetupService releases it at the end)
             getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -344,6 +431,7 @@ public final class SetupActivity extends Activity {
     public void onBackPressed() {
         switch (screen) {
             case PACKAGE: case FOLDER: show(Screen.CHOOSE); break;
+            case SAVES: show(savesFrom); break;
             default: leave();
         }
     }

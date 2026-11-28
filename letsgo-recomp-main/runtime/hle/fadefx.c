@@ -13,7 +13,8 @@
 // own: ring_thread). While a wild battle's transition plays,
 // trainer_bg_00 is uploaded with its hues turned to red. The state is set on the game thread, as the layout's animation
 // is stepped, and travels with the frame's command lists (renderthread.c) to the uploads (textures.c).
-// Pikachu 1.0.0 only (the hook's address and the fade object's fields); other builds keep the game's own.
+// Eevee 1.0.0 and Pikachu 1.0.0 (the hook's address in runtime/fnhook.c's table; the fade object's fields and
+// fade_front.arc are the same in both); Eevee 1.0.2 keeps the game's own.
 // Switches: debug.lgpe.ringblend 0 (no blending), debug.lgpe.wildhue <0-359> (the hue green is turned to, 0 = red),
 // debug.lgpe.fadespeed <percent> (the transition's speed at 60, a trainer's and a wild battle's alike; 200, the default
 // = one ring image a present, and no in-between images are shown; 100 = the game's length, with the in-betweens),
@@ -34,9 +35,9 @@
 #include "../ui2x.h"
 #include "../nvn/tegra.h"
 
-void rt_register_fnhook_raw(uint64_t addr, int (*fn)(Cpu *c, uint64_t addr));  // runtime/fnhook.c
+void rt_register_fnhook(uint64_t addr, int (*fn)(Cpu *c, uint64_t addr));  // runtime/fnhook.c
 void rt_call_original(Cpu *c, uint64_t addr);
-int rt_game_build(void);
+bool rt_game_build_full(void);
 uint64_t renderer_game_frame(void);
 bool fps60_half_update(void);
 
@@ -228,10 +229,10 @@ void fadefx_boot(const uint8_t *arc, size_t size) {
 }
 
 // ================================================================== game thread
-// The layout's animation update (Pikachu 1.0.0 f_20006636b0: x0 = the layout wrapper, s0 = the step in frames). The
+// The layout's animation update (f_7000663710, Pikachu 1.0.0 f_70006636b0: x0 = the layout wrapper, s0 = the step in frames). The
 // fade's is [fade+0x268], fade = [[[GOT 0x70015facf8]]+0x50], its type at +0x270 and state at +0x278 (2: fading out);
 // the layout's animation records of 0x40 at [L+0x258], trainer_out's is number 9, its frame the float at [[record+8]+0x20].
-#define LAYOUT_ANIM_PIKA GUEST_ADDRESS(0x70006636b0ull)
+#define LAYOUT_ANIM GUEST_ADDRESS(0x7000663710ull)
 #define GOT_FADE GUEST_ADDRESS(0x70015facf8ull)
 static int layout_hook(Cpu *c, uint64_t addr) {
     uint64_t mgr = R64(R64(GOT_FADE, 0), 0), fade = mgr ? R64(mgr, 0x50) : 0, L = fade ? R64(fade, 0x268) : 0;
@@ -266,8 +267,8 @@ static int layout_hook(Cpu *c, uint64_t addr) {
 
 void fadefx_configure(void) {
     g_log = getenv("LARECOMP_FADEFX_LOG") || prop_int("fadelog", 0);
-    if (rt_game_build() != 2 || getenv("LARECOMP_FADEFX_OFF")) return;
-    rt_register_fnhook_raw(LAYOUT_ANIM_PIKA, layout_hook);
+    if (!rt_game_build_full() || getenv("LARECOMP_FADEFX_OFF")) return;
+    rt_register_fnhook(LAYOUT_ANIM, layout_hook);
     g_hooked = true;
 }
 

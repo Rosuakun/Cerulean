@@ -12,7 +12,7 @@
 #endif
 
 #include "vk.h"
-#include "../astc.h"
+#include "swdec.h"
 #include "../renderer.h"
 #include "../../settings.h"
 #include "../../ui2x.h"
@@ -340,15 +340,24 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     VkFormat vf = mf.vf;
     if (b->ui2x) vf = b->ui2x_fmt, levels = 1;
     VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-    b->astc_bw = b->astc_bh = 0;
+    b->swdec = VK_FORMAT_UNDEFINED;
     if (!format_supports(vf, need)) {
-        bool astc = vf >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && vf <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
+        VkFormat dec = vk_swdec_target(vf);
         const FormatInfo *fi = t->layout.fmt;
-        if (astc && fi && fi->bpb == 16) {  // desktop GPUs: decoded on the CPU into an RGBA8 image of the same colour space
-            b->astc_bw = fi->bw;
-            b->astc_bh = fi->bh;
-            b->astc_srgb = t->format >= 0x87;
-            vf = b->astc_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        uint32_t bw = 0, bh = 0;
+        if (dec != VK_FORMAT_UNDEFINED) vk_swdec_block(vf, &bw, &bh);
+        // ASTC on desktop GPUs, BC on Mali: decoded on the CPU at upload (vk_swdec_decode)
+        if (dec != VK_FORMAT_UNDEFINED && fi && fi->bw == bw && fi->bh == bh && format_supports(dec, need)) {
+            static int nlog;
+            if (nlog++ < 8) LOG("[vk] format %d (nvn %#x): decoded on the CPU to format %d\n", vf, t->format, dec);
+#ifdef __ANDROID__
+            if (nlog == 1) {  // debug.lgpe.swdec_helpers=<n>: helper threads for large decodes (0: the render thread alone)
+                char v[PROP_VALUE_MAX] = "";
+                if (__system_property_get("debug.lgpe.swdec_helpers", v) > 0) vk_swdec_set_helpers(atoi(v));
+            }
+#endif
+            b->swdec = vf;
+            vf = dec;
         } else {
             static int nlog;
             if (nlog++ < 20) LOG("[vk] format %d (nvn %#x) not supported: RGBA8 instead\n", vf, t->format);
@@ -803,15 +812,21 @@ static bool ui2x_apply(NvnTexture *t, TexBackend *b, uint64_t data_hash) {
         destroy_image(b);
         create_image(t, b);
     }
-    if (b->format != f) {  // (the format isn't there: the game's own)
+    if (b->format != f && b->swdec != f) {  // (the format isn't there: the game's own)
         b->ui2x = 0;
         destroy_image(b);
         create_image(t, b);
         free(x.data);
         return false;
     }
-    VkSpan s = vk_transient(x.size, 16);
-    memcpy(s.ptr, x.data, x.size);
+    VkSpan s;
+    if (b->swdec) {  // (BC without GPU support: decoded like the game's own textures)
+        s = vk_transient((uint64_t)(x.w + 3) / 4 * 4 * ((x.h + 3) / 4 * 4) * vk_swdec_texel_bytes(f), 16);
+        vk_swdec_decode(f, x.data, (x.w + 3) / 4, (x.h + 3) / 4, s.ptr);
+    } else {
+        s = vk_transient(x.size, 16);
+        memcpy(s.ptr, x.data, x.size);
+    }
     free(x.data);
     VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = (x.w + 3) / 4 * 4, .bufferImageHeight = (x.h + 3) / 4 * 4,
                             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {x.w, x.h, 1}};
@@ -850,9 +865,20 @@ static bool fx_variant(NvnTexture *t, TexBackend *b) {
     const FormatInfo *fi = t->layout.fmt;
     LevelLayout l = tegra_level(&t->layout, 0);
     uint64_t n = (uint64_t)l.wb * l.hb * fi->bpb;
-    VkSpan s = vk_transient(n, 16);
-    tegra_deswizzle((const uint8_t *)(uintptr_t)t->addr, s.ptr, l.wb, l.hb, 1, fi->bpb, l.block_height_log2, l.block_depth_log2);
-    if (!fadefx_apply(b->fx_role, want, s.ptr, n)) { b->fx_role = 0; return false; }
+    // The variant is made from the game's blocks; an image the GPU can't sample them in (BC on Mali) gets them decoded
+    // like the game's own upload does (vk_swdec_decode), or it would show the raw blocks as texels.
+    uint8_t *blocks = b->swdec ? malloc(n) : NULL;
+    VkSpan s = {0};
+    if (!b->swdec) s = vk_transient(n, 16);
+    else if (!blocks) return false;
+    uint8_t *rows = b->swdec ? blocks : s.ptr;
+    tegra_deswizzle((const uint8_t *)(uintptr_t)t->addr, rows, l.wb, l.hb, 1, fi->bpb, l.block_height_log2, l.block_depth_log2);
+    if (!fadefx_apply(b->fx_role, want, rows, n)) { free(blocks); b->fx_role = 0; return false; }
+    if (b->swdec) {
+        s = vk_transient((uint64_t)l.wb * fi->bw * l.hb * fi->bh * vk_swdec_texel_bytes(b->swdec), 16);
+        vk_swdec_decode(b->swdec, blocks, l.wb, l.hb, s.ptr);
+        free(blocks);
+    }
     VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = l.wb * fi->bw, .bufferImageHeight = l.hb * fi->bh,
                             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                             .imageExtent = {l.w < b->width ? l.w : b->width, l.h < b->height ? l.h : b->height, 1}};
@@ -904,7 +930,7 @@ static void upload_texture_game(NvnTexture *t, TexBackend *b) {
     fx_tag(t, b);
     // the interface at 2x (runtime/ui2x.c): checked whenever the data is new
     if ((b->ui2x || (ui2x_candidate(t) && ui2x_enabled())) && ui2x_apply(t, b, h)) return;
-    if (b->format != mf.vf && !b->astc_bw) return;  // unsupported format: nothing sensible to copy
+    if (b->format != mf.vf && !b->swdec) return;  // unsupported format: nothing sensible to copy
     VkCommandBuffer cb = vk_upload_cmd();
     uint32_t layers = t->layout.layers ? t->layout.layers : 1;
     if (layers > b->layers && b->depth == 1) layers = b->layers;
@@ -914,18 +940,24 @@ static void upload_texture_game(NvnTexture *t, TexBackend *b) {
     for (uint32_t layer = 0; layer < layers; layer++) {
         for (uint32_t lv = 0; lv < levels; lv++) {
             LevelLayout l = tegra_level(&t->layout, lv);
-            if (b->astc_bw) {  // blocks -> linear block rows -> RGBA8 texels
+            if (b->swdec) {  // blocks -> linear block rows -> decoded texels (vk_swdec_decode), slice by slice
                 const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
-                uint8_t *blocks = malloc((uint64_t)l.wb * l.hb * 16);
-                if (linear) for (uint32_t y = 0; y < l.hb; y++) memcpy(blocks + (uint64_t)y * l.wb * 16, src + (uint64_t)y * t->stride, l.wb * 16);
-                else tegra_deswizzle(src, blocks, l.wb, l.hb, 1, 16, l.block_height_log2, l.block_depth_log2);
-                if (lv == 0 && layer == 0) texkey_log(t, blocks, (uint64_t)l.wb * l.hb * 16, 16);
-                VkSpan s = vk_transient((uint64_t)l.w * l.h * 4, 16);
-                astc_decode_ldr(blocks, l.w, l.h, b->astc_bw, b->astc_bh, b->astc_srgb, s.ptr);
+                uint64_t slice_bytes = (uint64_t)l.wb * l.hb * fi->bpb;
+                uint8_t *blocks = malloc(slice_bytes * l.d);
+                if (!blocks) continue;
+                if (linear) for (uint32_t y = 0; y < l.hb; y++) memcpy(blocks + (uint64_t)y * l.wb * fi->bpb, src + (uint64_t)y * t->stride, (size_t)l.wb * fi->bpb);
+                else tegra_deswizzle(src, blocks, l.wb, l.hb, l.d, fi->bpb, l.block_height_log2, l.block_depth_log2);
+                if (lv == 0 && layer == 0) texkey_log(t, blocks, slice_bytes, fi->bpb);
+                uint32_t pw = l.wb * fi->bw, ph = l.hb * fi->bh, slices = linear ? 1 : l.d;
+                uint64_t out_slice = (uint64_t)pw * ph * vk_swdec_texel_bytes(b->swdec);
+                VkSpan s = vk_transient(out_slice * slices, 16);
+                for (uint32_t z = 0; z < slices; z++)
+                    vk_swdec_decode(b->swdec, blocks + z * slice_bytes, l.wb, l.hb, (uint8_t *)s.ptr + z * out_slice);
                 free(blocks);
-                VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = l.w, .bufferImageHeight = l.h,
-                                        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, layer, 1},
-                                        .imageExtent = {l.w < level_w(b, lv) ? l.w : level_w(b, lv), l.h < level_h(b, lv) ? l.h : level_h(b, lv), 1}};
+                VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = pw, .bufferImageHeight = ph,
+                                        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, b->depth > 1 ? 0 : layer, 1},
+                                        .imageExtent = {l.w < level_w(b, lv) ? l.w : level_w(b, lv), l.h < level_h(b, lv) ? l.h : level_h(b, lv),
+                                                        b->depth > 1 ? slices : 1}};
                 vk_dl_note_upload((void *)b->image, rg.imageExtent.width, rg.imageExtent.height, rg.imageSubresource.mipLevel);
                 vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
                 continue;
@@ -1159,6 +1191,10 @@ VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool 
     if (v && (v->setmask & 4) && !(b->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))) {
         VkFormat vf = fmt_of(v->format).vf;
         if (vk_format(t->format) == b->format) fmt = vf;  // (fallback images keep their own format)
+        else if (b->swdec) {  // a decoded image: the view's own decoded format when it is that image's or its sRGB twin
+            VkFormat dv = vk_swdec_target(vf);
+            if (dv != VK_FORMAT_UNDEFINED && (dv == b->format || dv == srgb_twin(b->format))) fmt = dv;
+        }
     }
     uint32_t lv0 = v && (v->setmask & 1) ? v->base_level : 0;
     uint32_t nlv = v && (v->setmask & 1) && v->num_levels ? v->num_levels : b->levels - (lv0 < b->levels ? lv0 : 0);

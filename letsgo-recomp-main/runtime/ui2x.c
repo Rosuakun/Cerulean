@@ -26,8 +26,7 @@
 #include "platform.h"
 #include "settings.h"
 
-#define BCDEC_IMPLEMENTATION
-#include "../third_party/bcdec/bcdec.h"
+#include "nvn/bcn.h"
 #define STB_DXT_IMPLEMENTATION
 #include "../third_party/stb/stb_dxt.h"
 #define STB_IMAGE_IMPLEMENTATION
@@ -341,11 +340,11 @@ static uint8_t *decode_texture(const uint8_t *b, uint64_t bsize, uint64_t o, Dec
             case 0x1c: bcdec_bc3(blk, d, (int)pw * 4); break;
             case 0x20: bcdec_bc7(blk, d, (int)pw * 4); break;
             case 0x1d:
-                bcdec_bc4(blk, t, 4);
+                bcdec_bc4(blk, t, 4, 0);
                 for (int i = 0; i < 16; i++) { uint8_t *q = d + ((size_t)(i / 4) * pw + i % 4) * 4; q[0] = q[1] = q[2] = t[i]; q[3] = 255; }
                 break;
             case 0x1e:
-                bcdec_bc5(blk, t, 8);
+                bcdec_bc5(blk, t, 8, 0);
                 for (int i = 0; i < 16; i++) { uint8_t *q = d + ((size_t)(i / 4) * pw + i % 4) * 4; q[0] = t[i * 2]; q[1] = t[i * 2 + 1]; q[2] = 0; q[3] = 255; }
                 break;
             case 0x05: {  // R 0-4, G 5-9, B 10-14, A 15 (textures.c's expansion)

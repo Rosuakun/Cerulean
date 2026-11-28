@@ -177,6 +177,7 @@ static void parse_line(const char *line) {
     else if (!strcmp(key, "dpad_move")) g_settings.dpad_move = atoi(val) != 0;
     else if (!strcmp(key, "wild_battle")) g_settings.wild_battle = atoi(val) != 0;
     else if (!strcmp(key, "traditional_catch")) g_settings.traditional_catch = atoi(val) != 0;
+    else if (!strcmp(key, "better_chaining")) g_settings.better_chaining = atoi(val) != 0;
     else if (!strcmp(key, "profile")) g_settings.handheld = !strcmp(val, "handheld");
     else if (!strcmp(key, "skip_controller")) g_settings.skip_controller = atoi(val) != 0;
     else bind_settings_load(key, val);  // bind_pad_* / bind_key_*: runtime/hle/bindings.c
@@ -392,6 +393,7 @@ void settings_save(void) {
     fprintf(f, "dpad_move = %d\n", g_settings.dpad_move);
     fprintf(f, "wild_battle = %d\n", g_settings.wild_battle);
     fprintf(f, "traditional_catch = %d\n", g_settings.traditional_catch);
+    fprintf(f, "better_chaining = %d\n", g_settings.better_chaining);
     fprintf(f, "profile = %s\n", g_settings.handheld ? "handheld" : "docked");
     fprintf(f, "skip_controller = %d\n", g_settings.skip_controller);
     fprintf(f, "game_lang = %s\n", g_settings.game_lang);

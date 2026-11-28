@@ -27,20 +27,31 @@
 
 void guest_call(Cpu *c, uint64_t addr);
 int rt_game_build(void);
+bool rt_game_build_full(void);
+uint64_t rt_addr(uint64_t eevee);
 void rt_call_original(Cpu *c, uint64_t addr);
-void rt_register_fnhook_raw(uint64_t addr, int (*fn)(Cpu *c, uint64_t addr));
+void rt_register_fnhook(uint64_t addr, int (*fn)(Cpu *c, uint64_t addr));
 uint64_t renderer_present_count(void);
 
 #define GA(a) GUEST_ADDRESS(a##ull)
-#define FN_SCAN GA(0x7000623750)    // the function replaced
-#define FN_SORT GA(0x7000624c60)    // the game's sort of the item vector (begin, end)
-#define FN_VPINIT GA(0x70005e1650)  // fills a viewport struct (zeros, depth 0..1)
-#define FN_VPSET GA(0x70005e3090)   // SetViewports + SetScissors (ctx, first, count, struct)
-#define FN_VPDEF GA(0x7000644c30)   // the default viewport of an object
-#define FN_EMIT GA(0x70005e2fa0)    // CallCommands(ctx's command buffer, 1, rec's handle)
+#define FN_SCAN GA(0x70006237b0)    // the function replaced (Eevee 1.0.0 addresses; Pikachu's in runtime/fnhook.c)
+#define FN_SORT GA(0x7000624cc0)    // the game's sort of the item vector (begin, end)
+#define FN_VPINIT GA(0x70005e16b0)  // fills a viewport struct (zeros, depth 0..1)
+#define FN_VPSET GA(0x70005e30f0)   // SetViewports + SetScissors (ctx, first, count, struct)
+#define FN_VPDEF GA(0x7000644c90)   // the default viewport of an object
+#define FN_EMIT GA(0x70005e3000)    // CallCommands(ctx's command buffer, 1, rec's handle)
 #define GOT_GUARD GA(0x70015fb4e8)  // -> guard of the static class descriptor below
 #define GOT_DESC GA(0x70015fb4f0)   // -> the class descriptor the type test looks for
 #define GOT_SLOT GA(0x70015fb430)   // -> int: the frame slot
+// The functions above in the running build (rt_addr), looked up once per boot: the scan calls them for every item.
+static struct { _Atomic int build; uint64_t scan, sort, vpinit, vpset, vpdef, emit; } g_fn = {-1};
+static void resolve_fns(void) {
+    int b = rt_game_build();
+    if (atomic_load_explicit(&g_fn.build, memory_order_acquire) == b) return;
+    g_fn.scan = rt_addr(FN_SCAN), g_fn.sort = rt_addr(FN_SORT), g_fn.vpinit = rt_addr(FN_VPINIT);
+    g_fn.vpset = rt_addr(FN_VPSET), g_fn.vpdef = rt_addr(FN_VPDEF), g_fn.emit = rt_addr(FN_EMIT);
+    atomic_store_explicit(&g_fn.build, b, memory_order_release);
+}
 
 volatile int g_natscan;  // the mode asked for at launch (0: off)
 
@@ -197,11 +208,11 @@ static void vp_call(Cpu *c, bool emit, uint64_t ctx, const uint32_t w4[4], uint3
     uint64_t s = c->sp;
     for (int i = 0; i < 0x30; i += 8) st64(s + i, 0);
     c->x[0] = s;
-    guest_call(c, FN_VPINIT);
+    guest_call(c, g_fn.vpinit);
     for (int i = 0; i < 4; i++) st32(s + 4 * i, w4[i]);
     c->x[24] = layer;
     c->x[0] = ctx, c->x[1] = 0, c->x[2] = 1, c->x[3] = s;
-    guest_call(c, FN_VPSET);
+    guest_call(c, g_fn.vpset);
     c->sp = sp;
 }
 static bool scan(Cpu *c, uint64_t obj, bool emit) {
@@ -220,7 +231,7 @@ static bool scan(Cpu *c, uint64_t obj, bool emit) {
         } else if (prev) {
             uint64_t p60 = ld64(obj + 0x60);
             c->x[0] = obj;
-            guest_call(c, FN_VPDEF);
+            guest_call(c, g_fn.vpdef);
             uint64_t p = c->x[0], base = ld64(p60 + 0x58), slot = slot_now();
             uint32_t w4[4] = {ld32(p), ld32(p + 4), ld32(p + 8), ld32(p + 12)};
             vp_call(c, emit, base + slot * 0x168, w4, layer);
@@ -244,7 +255,7 @@ static bool scan(Cpu *c, uint64_t obj, bool emit) {
             if (layer) atomic_fetch_add(&n_upper, 1);
             c->x[24] = layer, c->x[26] = b + 8 * (uint64_t)i;  // (as the game's registers: listseq.c reads them)
             c->x[0] = ev.a0, c->x[1] = ev.a1;
-            guest_call(c, FN_EMIT);
+            guest_call(c, g_fn.emit);
         }
     }
     return true;
@@ -254,7 +265,7 @@ static bool scan(Cpu *c, uint64_t obj, bool emit) {
 static int cap_hook(Cpu *c, uint64_t addr) {
     if (!t_capturing) return 0;
     NsEv ev = {0};
-    if (addr == FN_EMIT) ev.kind = 2, ev.a0 = c->x[0], ev.a1 = c->x[1], ev.layer = (uint32_t)c->x[24];
+    if (addr == g_fn.emit) ev.kind = 2, ev.a0 = c->x[0], ev.a1 = c->x[1], ev.layer = (uint32_t)c->x[24];
     else {
         ev.kind = 1, ev.a0 = c->x[0], ev.a1 = (uint32_t)c->x[1] | ((uint64_t)(uint32_t)c->x[2] << 32);
         for (int i = 0; i < 6; i++) ev.w[i] = ld32(c->x[3] + 4 * (uint64_t)i);
@@ -383,7 +394,7 @@ static void native(Cpu *c) {
                     dropped, n1, t_releases);
         }
     }
-    if (ld32(obj + 0x1d8)) { c->x[0] = ld64(obj + 0x188), c->x[1] = end; guest_call(c, FN_SORT); }
+    if (ld32(obj + 0x1d8)) { c->x[0] = ld64(obj + 0x188), c->x[1] = end; guest_call(c, g_fn.sort); }
     bool ok = scan(c, obj, true);
     memcpy(&c->x[19], save, sizeof save);
     if (ok) atomic_fetch_add(&n_native, 1);
@@ -392,8 +403,8 @@ static void native(Cpu *c) {
 
 static void register_once(void) {
     if (g_natscan == 2) {  // check mode: the game's calls to the two wrappers are captured
-        rt_register_fnhook_raw(FN_EMIT, cap_hook);
-        rt_register_fnhook_raw(FN_VPSET, cap_hook);
+        rt_register_fnhook(FN_EMIT, cap_hook);
+        rt_register_fnhook(FN_VPSET, cap_hook);
     }
     LOG("[natscan] mode %d (%s)\n", g_natscan, g_natscan == 1 ? "native" : g_natscan == 2 ? "check" : "native, maintenance self-checked");
 }
@@ -401,12 +412,13 @@ static void register_once(void) {
 // From the object hook (cmdbuf.c obj_hook), only while g_natscan: 1 = handled (the game's function ran or was
 // replaced), 0 = run the game's function as usual.
 int natscan_run(Cpu *c, uint64_t addr) {
-    if (rt_game_build() != GAME_BUILD_PIKACHU_100) {  // (per call: the build is set again at every boot)
+    if (!rt_game_build_full()) {  // (per call: the build is set again at every boot)
         static atomic_int said;
-        if (!atomic_exchange(&said, 1)) LOG("[natscan] mode %d asked for, but the running build is not Pikachu 1.0.0: off\n", g_natscan);
+        if (!atomic_exchange(&said, 1)) LOG("[natscan] mode %d asked for, but the running build is not Eevee or Pikachu 1.0.0: off\n", g_natscan);
         return 0;
     }
-    if (addr != FN_SCAN) return 0;
+    resolve_fns();
+    if (addr != g_fn.scan) return 0;
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, register_once);
     atomic_fetch_add(&n_calls, 1);

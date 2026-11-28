@@ -61,6 +61,8 @@ You can also set the whole game to 30 fps in the sidebar, which uses less power.
 - **A sidebar** (press Back in game): 30/60 fps, Docked or Handheld profile, dynamic resolution, a frame rate counter
   (off by default), mods, GPU drivers and the diagnostic log.
 - **Mods:** import the Polished Pikachu or Enhanced Eevee ROM hack from the sidebar. It plays with its own save file.
+- **Save import and export:** on the game picker, hold a game (or press X / Y), then **Save data**. The file is the
+  game's own `savedata.bin`. With a ROM hack on, it is that hack's save.
 - **GPU drivers:** import a Turnip driver package. A driver is native code, so only use ones you trust.
 - **Local wireless over Wi-Fi** (experimental): Online features don't work;
   **Mystery Gift can stay on "Connecting" until you restart the game.**
@@ -112,11 +114,14 @@ Finishing 60 fps integration (cutscenes and conversations), further optimization
 ## Building
 
 Cerulean is built on Windows with `py -3 tools/dev.py` (`runtime`, then `apk`), the Android SDK and NDK r30, a JDK,
-CMake, Ninja and Python 3. The paths of those tools and of the dependencies (SDL3, FFmpeg, shaderc, VMA) are set at
-the top of [`tools/dev.py`](tools/dev.py) and in its help text; the compiler kit for on-device setup comes from
-`tools/clang_kit.py`.
+CMake, Ninja and Python 3. Tell [`tools/dev.py`](tools/dev.py) where the tools and SDL3's sources are with environment
+variables or `work/dev-paths.json` (its help text lists them); FFmpeg, shaderc and VMA go in `work/android-deps`. The
+compiler kit for on-device setup comes from `tools/clang_kit.py`.
 
 ## Credits and licenses
+
+Cerulean is Copyright (C) 2026 teton-dev, licensed under the [GNU GPL](LICENSE), version 3 or (at your option) any later version, without warranty. This includes
+Cerulean's changes under `letsgo-recomp-main/`. The parts from other projects keep their own licenses.
 
 Cerulean is built on [Let's Go Recomp](https://github.com/raulzrrs/letsgo-recomp) by raulzrrs, which builds on
 [LAS Recomp](https://github.com/peiikai/LASRecomp) by Peiikai (both MIT; upstream's

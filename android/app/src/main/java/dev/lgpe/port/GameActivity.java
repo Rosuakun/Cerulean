@@ -27,6 +27,7 @@ public final class GameActivity extends SDLActivity {
 
     private CeruleanSidebar sidebar;
     private boolean ceruleanMissing;
+    private TouchControls controls;  // the on-screen controls (null until SDL's layout is up)
 
     @Override
     protected void onCreate(android.os.Bundle state) {
@@ -35,6 +36,8 @@ public final class GameActivity extends SDLActivity {
         String fault = LogExporter.stashPreviousFault(this);
         super.onCreate(state);
         if (fault != null) getWindow().getDecorView().post(() -> askToSaveFault(fault));
+        // (after SDL's setContentView: the controls are siblings of its layout, added above it)
+        if (!isFinishing()) controls = new TouchControls(this);
     }
 
     private void askToSaveFault(String reason) {
@@ -136,7 +139,11 @@ public final class GameActivity extends SDLActivity {
             sidebar = new CeruleanSidebar(this, new CeruleanSidebar.Host() {
                 @Override public int state() { return nativeCeruleanState(); }
                 @Override public void set(int which, boolean on) { nativeCeruleanSet(which, on); }
-                @Override public void opened(boolean open) { nativeCeruleanOpen(open); }
+                @Override public void opened(boolean open) {
+                    nativeCeruleanOpen(open);
+                    if (controls != null) controls.setSidebarOpen(open);
+                }
+                @Override public TouchControls touchControls() { return controls; }
                 @Override public String resolution() { return nativeCeruleanResolution(); }
                 @Override public String mods() { return nativeCeruleanMods(); }
                 @Override public void setMods(String list) { nativeCeruleanSetMods(list); }
@@ -162,12 +169,17 @@ public final class GameActivity extends SDLActivity {
 
     // Back (the button, from any device, or the gesture) opens and closes the sidebar; it never leaves the game.
     // SDL would otherwise send a gamepad's Back to the game as Minus and finish the activity on any other.
+    // (the layout editor is left with Back instead: Done saves the same way)
     @Override
     public boolean dispatchKeyEvent(android.view.KeyEvent event) {
         if (event.getKeyCode() == android.view.KeyEvent.KEYCODE_BACK) {
-            if (event.getAction() == android.view.KeyEvent.ACTION_UP && !event.isCanceled()) toggleSidebar();
+            if (event.getAction() == android.view.KeyEvent.ACTION_UP && !event.isCanceled()) {
+                if (controls != null && controls.editing()) controls.stopEditing(); else toggleSidebar();
+            }
             return true;
         }
+        if (controls != null && event.getAction() == android.view.KeyEvent.ACTION_DOWN && TouchControls.fromController(event))
+            controls.controllerUsed();
         // (open: it reads the key, and SDL still gets it - the runtime holds the game's controls at rest - so a button
         // held through the sidebar isn't left pressed)
         if (sidebar != null && sidebar.isOpen()) sidebar.onKey(event);
@@ -177,12 +189,27 @@ public final class GameActivity extends SDLActivity {
     @Override
     public boolean dispatchGenericMotionEvent(android.view.MotionEvent event) {
         if (sidebar != null && sidebar.isOpen()) sidebar.onMotion(event);
+        if (controls != null && TouchControls.fromController(event)) controls.controllerUsed();
         return super.dispatchGenericMotionEvent(event);
+    }
+
+    // A finger on the screen brings back controls a controller hid (seen before the views get it, so it can take one).
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+        if (controls != null && event.getActionMasked() == android.view.MotionEvent.ACTION_DOWN
+            && event.isFromSource(android.view.InputDevice.SOURCE_TOUCHSCREEN)) controls.screenTouched();
+        return super.dispatchTouchEvent(event);
     }
 
     @Override
     public void onBackPressed() {
-        toggleSidebar();
+        if (controls != null && controls.editing()) controls.stopEditing(); else toggleSidebar();
+    }
+
+    @Override
+    protected void onPause() {
+        if (controls != null) controls.release();
+        super.onPause();
     }
 
     @Override
@@ -196,6 +223,7 @@ public final class GameActivity extends SDLActivity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) getWindow().getDecorView().post(this::restoreFullscreen);
+        else if (controls != null) controls.release();
     }
 
     private void restoreFullscreen() {

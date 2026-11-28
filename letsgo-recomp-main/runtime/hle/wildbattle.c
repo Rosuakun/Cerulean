@@ -34,6 +34,7 @@
 
 void rt_register_fnhook(uint64_t addr, int (*fn)(Cpu *c, uint64_t addr));  // runtime/fnhook.c
 void rt_call_original(Cpu *c, uint64_t addr);
+void rt_call_running(Cpu *c, uint64_t addr);    // runtime/fnhook.c: a running-build address (a pointer read from memory), untranslated
 uint64_t rt_addr(uint64_t eevee);  // runtime/fnhook.c: an Eevee 1.0.0 address in the running build (0: unknown build)
 uint64_t renderer_game_frame(void);
 
@@ -127,10 +128,13 @@ static uint8_t g_rec[0x60] __attribute__((aligned(16)));  // (the synthetic reco
 #define WILD_BUILDER GUEST_ADDRESS(0x70003058f0ull)
 // What the builder reads from the touched Pokémon's object P (docs/MODO-BATALHA.md): species f_70002185d0(P), form
 // f_70002186a0(P), level = byte P+0xf0c, IVs = six bytes P+0xf18, +0xf1c, ... +0xf2c, gender = word P+0x40c (0 male, 1 female,
-// else none: the builder turns it into 1 / 2 / 0, the record's fixed-gender codes).
+// else none: the builder turns it into 1 / 2 / 0, the record's fixed-gender codes), shiny = byte P+0x410 (not 0: the
+// spec's shiny mode 1 = shiny, else 2 = not shiny), size = the u16 scalars P+0xf10 / P+0xf12 (spec +0x4a / +0x4c).
 static bool g_wild_valid;
 static uint32_t g_wild_species, g_wild_form, g_wild_level, g_wild_gender;
 static int8_t g_wild_iv[6];
+static bool g_wild_shiny;
+static uint16_t g_wild_size[2];  // (P+0xf10, P+0xf12)
 static bool g_explicit;  // LARECOMP_WILDBATTLE_SPECIES given: that one, whatever was touched
 static bool g_moves_given;  // LARECOMP_WILDBATTLE_MOVES given: those moves, not the level-up ones
 static int logpoke_hook(Cpu *c, uint64_t addr) {
@@ -152,6 +156,9 @@ static int logpoke_hook(Cpu *c, uint64_t addr) {
     g_wild_level = R8(p, 0xf0c);
     g_wild_gender = R32(p, 0x40c) == 0 ? 1 : R32(p, 0x40c) == 1 ? 2 : 0;
     for (int i = 0; i < 6; i++) g_wild_iv[i] = (int8_t)R8(p, 0xf18 + 4 * i);
+    g_wild_shiny = R8(p, 0x410) != 0;
+    g_wild_size[0] = *(volatile uint16_t *)(uintptr_t)(p + 0xf10);
+    g_wild_size[1] = *(volatile uint16_t *)(uintptr_t)(p + 0xf12);
     g_wild_valid = true;
     if (!getenv("LARECOMP_WILDBATTLE_LOGPOKE")) return 0;
     LOG("[wild] f%llu builder: P %llx species %llu form %llu | +f0c %u +f10 %u +f12 %u | +f18..f2c %d %d %d %d %d %d | +40c %u +410 %u\n",
@@ -168,7 +175,23 @@ static int logpoke_hook(Cpu *c, uint64_t addr) {
     return 0;  // (the builder runs)
 }
 
+// Test switches for the shiny / size path: debug.lgpe.wildshiny 1 makes every wild Pokémon built from now on shiny (its
+// spec's shiny mode "roll" -> 1), debug.lgpe.wildsize <0-255> gives them both size scalars (read once, as the wild
+// battles' hooks go in). Only outside our battles, and only specs still saying "roll" / "random size" (0x100): the
+// spawns'. The battle's Pokémon is built through here too (its spec at cfg+0x58), and is left as config_hook made it -
+// the battle and the caught Pokémon show the test's values only if they were carried over from the touched one.
+static bool g_test_shiny;
+static int g_test_size = -1;
 static int build_hook(Cpu *c, uint64_t addr) {
+    uint64_t spec = c->x[2];
+    volatile uint16_t *size = (volatile uint16_t *)(uintptr_t)(spec + 0x4a);  // (+0x4a, +0x4c)
+    if (g_active)
+        LOG("[wild] test: the battle's Pokémon is built with shiny mode %u, size %u / %u\n", R32(spec, 8), size[0], size[1]);
+    else {
+        if (g_test_shiny && R32(spec, 8) == 0) R32(spec, 8) = 1;
+        if (g_test_size >= 0 && size[0] == 0x100 && size[1] == 0x100) size[0] = size[1] = (uint16_t)g_test_size;
+    }
+    if (!g_usecfg) return 0;
     if (c->x[30] != rt_addr(WILD_BUILDER_RETURN)) return 0;  // (another builder: the game's own)
     uint64_t cfg = c->x[0], lr = c->x[30];
     rt_call_original(c, addr);
@@ -186,6 +209,17 @@ static int config_hook(Cpu *c, uint64_t addr) {
     uint64_t lr = c->x[30];
     rt_call_original(c, addr);  // the configuration from our synthetic record
     c->x[30] = lr;
+    // The touched Pokémon's shininess and size, written where the game's own capture has them (f_70003058f0 fills the
+    // same spec, here at cfg+0x58): the record can't carry them - Snorlax's says "roll anew" (0) for shiny, and its size
+    // fields are taken only when 1 or more, while 0 is a valid scalar.
+    if (g_wild_valid && !g_explicit) {
+        uint64_t spec = cfg + 0x58;
+        R32(spec, 8) = g_wild_shiny ? 1 : 2;
+        *(volatile uint16_t *)(uintptr_t)(spec + 0x4a) = g_wild_size[0];
+        *(volatile uint16_t *)(uintptr_t)(spec + 0x4c) = g_wild_size[1];
+        LOG("[wild] the battle's Pokémon: %s, size %u / %u (the touched one's)\n", g_wild_shiny ? "shiny" : "not shiny",
+            g_wild_size[0], g_wild_size[1]);
+    }
     if (g_usecfg && g_cfg_valid) {
         uint8_t from_rec[CFG_SIZE];
         memcpy(from_rec, (const void *)(uintptr_t)cfg, CFG_SIZE);
@@ -246,7 +280,41 @@ static uint64_t party_call(Cpu *c, uint64_t fn, uint32_t arg, bool native, int *
     return r;
 }
 
-// Whether the starter itself is the one walking with the player (early in the game no other Pokémon does: issue #6).
+// Whether the starter rides on the player's shoulder. Asked when no one walks with the player, as the party's answers
+// don't say whether the shoulder is taken then. Asked of the field as the script native
+// SetBuddyPokemonVisibility_ (Pikachu f_7000189d70) does: the field's objects ([field+0x90], list +0x130, count +0x138),
+// the one that is the player (f_7000191700(obj+0x50), and [obj+0xb20] 0), its buddy [obj+0xb48].
+// A battle empties that list, so the answer is the last one the map gave: field_hook looks while the player walks (the
+// game's own battles ask only once they run).
+#define IS_PLAYER_OBJ GUEST_ADDRESS(0x7000191700ull)
+static bool g_rides;
+static void ride_look(Cpu *c) {
+    uint64_t field = R64(R64(R64(GUEST_ADDRESS(0x70015fad08ull), 0), 0), 0x98);
+    uint64_t objs = field ? R64(field, 0x90) : 0;
+    if (!objs) return;
+    uint64_t list = R64(objs, 0x130), n = R64(objs, 0x138);
+    uint64_t keep[32], sp = c->sp;
+    memcpy(keep, c->x, sizeof keep);
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t obj = R64(list, 8 * i);
+        c->sp = sp - 0x40;
+        c->x[0] = obj + 0x50;
+        rt_call_original(c, IS_PLAYER_OBJ);
+        if ((c->x[0] & 1) && !R32(obj, 0xb20)) {
+            g_rides = R64(obj, 0xb48) != 0;
+            break;
+        }
+    }
+    memcpy(c->x, keep, sizeof keep);
+    c->sp = sp;
+}
+static bool starter_rides(Cpu *c) {
+    ride_look(c);
+    return g_rides;
+}
+
+// Whether the starter has no place on the shoulder: it walks with the player (the walking slot is its own), or no one
+// walks and the player has no buddy (starter_rides). No one walking (slot -1) is the usual save with the starter riding.
 // The battle sends the starter in with ee422.bseq (f_7000a88780 for the opening, f_7000a8ced0 for a switch), which moves
 // the walking Pokémon's field model into the battle; with the starter walking alone, the static battle - the kind this
 // mode starts - has none for it and the game stops (f_7000a9ddb0 reading a null pointer), whether the starter leads or
@@ -257,10 +325,11 @@ static bool starter_walks_alone_q(Cpu *c, bool quiet) {
     int n = (int)(uint32_t)party_call(c, NATIVE_PARTY_COUNT, 0, true, NULL), starter = -1;
     for (int i = 0; i < n && i < 6; i++)
         if (party_call(c, NATIVE_IS_BUDDY, (uint32_t)i, true, NULL) & 1) { starter = i; break; }
+    bool rides = starter >= 0 && walking < 0 && starter_rides(c);
     if (!quiet)
-        LOG("[wild] f%llu party: %d, walking with the player: slot %d, starter: slot %d\n", (unsigned long long)renderer_game_frame(),
-            n, walking, starter);
-    return starter >= 0 && (walking == starter || walking < 0);
+        LOG("[wild] f%llu party: %d, walking with the player: slot %d, starter: slot %d%s\n", (unsigned long long)renderer_game_frame(),
+            n, walking, starter, rides ? " (riding on the shoulder)" : "");
+    return starter >= 0 && (walking == starter || (walking < 0 && !rides));
 }
 static bool starter_walks_alone(Cpu *c) { return starter_walks_alone_q(c, false); }
 // The game's own battles (trainers, the static ones): the same guard. A starter that walks instead of riding on the
@@ -551,19 +620,21 @@ static void battle_lost(Cpu *c) {
     if (out[0]) {  // (its handle let go, as the native does)
         uint64_t o = out[0] + 0x48;
         c->x[0] = o;
-        rt_call_original(c, R64(R64(o, 0), 0x18));
+        rt_call_running(c, R64(R64(o, 0), 0x18));
     }
     memcpy(c->x, save, sizeof save);
     c->x[30] = lr, c->sp = sp;
 }
 
 // A guest function called from a hook: three arguments, x0 back.
+// (fn: the running build's address - rt_addr(X) for the runtime's own, a vtable entry as read: runtime/fnhook.c
+// rt_call_running)
 static uint64_t call3(Cpu *c, uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2) {
     uint64_t save[32], lr = c->x[30], sp = c->sp;
     memcpy(save, c->x, sizeof save);
     c->sp = (sp - 0x100) & ~0xfull;
     c->x[0] = a0, c->x[1] = a1, c->x[2] = a2;
-    rt_call_original(c, fn);
+    rt_call_running(c, fn);
     uint64_t r = c->x[0];
     memcpy(c->x, save, sizeof save);
     c->x[30] = lr, c->sp = sp;
@@ -571,13 +642,14 @@ static uint64_t call3(Cpu *c, uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2
 }
 // A test's warp to a large town, for measurements there (never in the launcher; nothing is saved by it):
 // setprop debug.lgpe.warp saffron | fuchsia | pallet | forest | fgate, taken once each time the value changes, on the world's update.
-// The game's own map change (Pikachu 1.0.0 f_700028fb40, behind the script command MapChangeCore_): x0 = the allocator
+// The game's own map change (MAP_CHANGE, Pikachu 1.0.0 f_700028fb40, behind the script command MapChangeCore_): x0 = the allocator
 // [[[GOT 0x70015faab8]]+0x68], w1 = 0, x2 -> the area {hash, -> name, length, 0}, x3 = the zone's hash, x4 -> x y z 0,
 // w5 = 1 (black fade), w6 = 1, w7 = 0, x8 -> the process's handle, given back through [[h+0x48]+0x18](h+0x48).
 // Hashes and arrival points: placement's ZoneNameHashTable / AreaNameHashTable and the Sky Dash arrival records.
+#define MAP_CHANGE GUEST_ADDRESS(0x700028fb70ull)
 static void debug_warp(Cpu *c) {
 #ifdef __ANDROID__
-    extern int rt_game_build(void);
+    extern bool rt_game_build_full(void);
     static char last[92];
     static uint64_t at;
     if (at++ % 30) return;
@@ -597,7 +669,7 @@ static void debug_warp(Cpu *c) {
     };
     int k = -1;
     for (int i = 0; i < (int)(sizeof to / sizeof to[0]); i++) if (!strcmp(v, to[i].name)) k = i;
-    if (k < 0 || rt_game_build() != 2 || g_active || g_hidden || g_catch.catching) return;
+    if (k < 0 || !rt_game_build_full() || g_active || g_hidden || g_catch.catching) return;
     uint64_t g = R64(GUEST_ADDRESS(0x70015faab8ull), 0), o = g ? R64(g, 0) : 0, alloc = o ? R64(o, 0x68) : 0;
     if (!alloc) return;
     Cpu save = *c;
@@ -613,11 +685,11 @@ static void debug_warp(Cpu *c) {
     c->x[0] = alloc, c->x[1] = 0, c->x[2] = c->sp + 0x40, c->x[3] = to[k].zone, c->x[4] = c->sp + 0x60;
     c->x[5] = 1, c->x[6] = 1, c->x[7] = 0, c->x[8] = c->sp + 0x80;
     LOG("[wild] f%llu test warp to %s (%s)\n", (unsigned long long)renderer_game_frame(), to[k].name, to[k].area);
-    rt_call_original(c, GUEST_ADDRESS(0x700028fb40ull));
+    rt_call_original(c, MAP_CHANGE);
     uint64_t h = *out;
     if (h) {
         c->x[0] = h + 0x48;
-        rt_call_original(c, R64(R64(h + 0x48, 0), 0x18));
+        rt_call_running(c, R64(R64(h + 0x48, 0), 0x18));
     }
     *c = save;
 #else
@@ -626,6 +698,8 @@ static void debug_warp(Cpu *c) {
 }
 static int field_hook(Cpu *c, uint64_t addr) {
     (void)addr;
+    static unsigned ticks;
+    if (!(ticks++ % 30)) ride_look(c);  // (starter_rides: what the map says, for the battles that can't ask it)
     debug_warp(c);
     if (g_lost && !g_active) {
         g_lost = false;
@@ -923,18 +997,26 @@ static int after_battle_hook(Cpu *c, uint64_t addr) {
 #define BATTLE_EVENT_UPDATE GUEST_ADDRESS(0x700028be80ull)
 #define STATIC_UPDATE GUEST_ADDRESS(0x7000289b40ull)
 static bool g_state_log;
-// (a test switch: its environment variable, or on Android `setprop debug.lgpe.<prop> 1`)
-static bool test_switch(const char *env, const char *prop) {
-    if (getenv(env)) return true;
+// (a test setting: its environment variable, or on Android `setprop debug.lgpe.<prop> <value>`; NULL: neither)
+static const char *test_value(const char *env, const char *prop) {
+    if (getenv(env)) return getenv(env);
 #ifdef __ANDROID__
-    char name[64], v[92] = "";
+    static __thread char v[92];
+    char name[64];
     snprintf(name, sizeof name, "debug.lgpe.%s", prop);
+    v[0] = 0;
     __system_property_get(name, v);
-    return v[0] && v[0] != '0';
+    return v[0] ? v : NULL;
 #else
     (void)prop;
-    return false;
+    return NULL;
 #endif
+}
+// (a test switch: set, and not "0" on Android)
+static bool test_switch(const char *env, const char *prop) {
+    if (getenv(env)) return true;
+    const char *v = test_value(env, prop);
+    return v && v[0] != '0';
 }
 static int battle_event_hook(Cpu *c, uint64_t addr) {
     int k = addr == rt_addr(BATTLE_EVENT_UPDATE);
@@ -1252,18 +1334,18 @@ enum { TXT_CATCHING, TXT_AGAIN, TXT_RUN, TXT_RUN_ASK, TXT_RUN_DONE, TXT_GOTCHA, 
 // a new game starts and keeps it, whatever the console's is - so the launcher's choice (game_language: what the game is
 // told the console's language is) can differ from what is on the screen (RP6, 2026-11-20: larecomp.ini game_lang = ja
 // with an English save - the game in English, our lines in Japanese). The game keeps its text's language as a number
-// in a global (Pikachu 1.0.0: the word at main +0x1614b34, set by f_70001b3250), which f_70001b3260 turns into the
+// in a global (the word at main +0x1614b34 in both 1.0.0 builds, set by f_70001b3280 / Pikachu f_70001b3250), which f_70001b3290 turns into the
 // message files' folder, bin/message/<folder>/: 1 JPN_KANJI, 2 English, 3 French, 4 Italian, 5 German, 6 Spanish,
 // 7 Korean, 8 Simp_Chinese, 9 Trad_Chinese, anything else JPN. (The files themselves are opened by a path without the
 // folder - "common/btl_std.dat" - so their loads don't tell.) Unknown build, or no number yet: game_language.
-#define TEXT_LANGUAGE_PIKA GUEST_ADDRESS(0x7001614b34ull)
+#define TEXT_LANGUAGE GUEST_ADDRESS(0x7001614b34ull)
 static const char *text_language(void) {
     extern const char *game_language(void);
-    extern int rt_game_build(void);
+    extern bool rt_game_build_full(void);
     static const char *const k[] = {NULL, "ja", "en", "fr", "it", "de", "es", "ko", "zh-CN", "zh-TW"};
     static uint32_t last;
-    if (rt_game_build() != 2) return game_language();
-    uint32_t id = R32(TEXT_LANGUAGE_PIKA, 0);
+    if (!rt_game_build_full()) return game_language();
+    uint32_t id = R32(TEXT_LANGUAGE, 0);
     if (id != last) {
         last = id;
         LOG("[wild] f%llu the game's text is in language %u (%s; the launcher's: %s)\n", (unsigned long long)renderer_game_frame(), id,
@@ -1658,8 +1740,8 @@ static int decide_hook(Cpu *c, uint64_t addr) {
     static int autocatch = -1;
     if (autocatch < 0) autocatch = getenv("LARECOMP_WILDBATTLE_AUTOCATCH") ? atoi(getenv("LARECOMP_WILDBATTLE_AUTOCATCH")) : 0;
     bool test = autocatch > 0 && ++g_catch.choices == autocatch;
-    extern int rt_game_build(void);
-    if (rt_game_build() == 2 && wildbattle_traditional_catch()) {
+    extern bool rt_game_build_full(void);
+    if (rt_game_build_full() && wildbattle_traditional_catch()) {
         // CATCH is the Bag button with the catch items in its lists; the game's own Bag gets its own back
         if (catch_bag_open(c, pressed || test) && (pressed || test)) {
             R32(act, 0x10) = 3;
@@ -1753,11 +1835,11 @@ bool wildbattle_menu_active(void) {
     return g_active && on;
 }
 
-// Research (stage E4, Pikachu 1.0.0 only): the battle client's effect loader (f_7000a81380 in Pikachu; Eevee f_7000a81370:
+// Research (stage E4): the battle client's effect loader (f_7000a81370; Pikachu f_7000a81380:
 // x0 = the client, w1 = the effect id 0..0x7d) looks the id up in a data table ("g_table", column "fileName") and loads
 // bin/battle/waza/sequence/<fileName>.bseq (formatted on its stack, sp+0x30 inside it), or ee000.bseq without one.
 // Logged with the mode on: which effect ids the battle plays, and their sequences - the throw needs one of its own.
-#define EFFECT_LOAD_PIKA GUEST_ADDRESS(0x7000a81380ull)
+#define EFFECT_LOAD GUEST_ADDRESS(0x7000a81370ull)
 static int effect_load_hook(Cpu *c, uint64_t addr) {
     if (!g_enabled && !g_active) return 0;
     uint64_t lr = c->x[30], sp = c->sp, client = c->x[0];
@@ -1778,8 +1860,8 @@ static int effect_load_hook(Cpu *c, uint64_t addr) {
 // handles at +0 and +0x20 - released through [[h+0x48]+0x18] with x0 = h+0x48), then starts it with f_7000a816a0(x0 =
 // the client, x1 -> request, w2 = 0). seq_play_hook keeps the client and logs every sequence started; play_sequence starts
 // one of ours. LARECOMP-free: on with the mode, logged only.
-#define SEQ_REQUEST_PIKA GUEST_ADDRESS(0x7000a81ea0ull)
-#define SEQ_PLAY_PIKA GUEST_ADDRESS(0x7000a816a0ull)
+#define SEQ_REQUEST GUEST_ADDRESS(0x7000a81e90ull)
+#define SEQ_PLAY GUEST_ADDRESS(0x7000a81690ull)
 static int seq_play_hook(Cpu *c, uint64_t addr) {
     (void)addr;
     if (!g_enabled && !g_active) return 0;
@@ -1811,11 +1893,11 @@ static int seq_request_hook(Cpu *c, uint64_t addr) {
 static void seq_release(Cpu *c, uint64_t h) {
     if (!h) return;
     c->x[0] = h + 0x48;
-    rt_call_original(c, R64(R64(h, 0x48), 0x18));
+    rt_call_running(c, R64(R64(h, 0x48), 0x18));
 }
 static bool play_sequence(Cpu *c, const char *path) {
-    extern int rt_game_build(void);
-    if (rt_game_build() != 2 || !g_client) return false;
+    extern bool rt_game_build_full(void);
+    if (!rt_game_build_full() || !g_client) return false;
     static char p[256];
     snprintf(p, sizeof p, "%s", path);
     uint64_t save[32], lr = c->x[30], sp = c->sp;
@@ -1824,9 +1906,9 @@ static bool play_sequence(Cpu *c, const char *path) {
     uint64_t req = c->sp + 0x40;
     memset((void *)(uintptr_t)req, 0, 0x40);
     c->x[0] = (uint64_t)(uintptr_t)p, c->x[8] = req;
-    rt_call_original(c, SEQ_REQUEST_PIKA);
+    rt_call_original(c, SEQ_REQUEST);
     c->x[0] = g_client, c->x[1] = req, c->x[2] = 0;
-    rt_call_original(c, SEQ_PLAY_PIKA);
+    rt_call_original(c, SEQ_PLAY);
     seq_release(c, R64(req, 0x20));
     seq_release(c, R64(req, 0));
     memcpy(c->x, save, sizeof save);
@@ -1843,7 +1925,7 @@ static bool play_sequence(Cpu *c, const char *path) {
 // opened (msgwin_hook keeps the call), the first poll starts our sequence, the polls answer "not done" while it plays,
 // and when it has ended the kept window call is made - the line shows, and the game's own wait goes on from there.
 // THROW_MAX: shown anyway after that many frames.
-#define MSG_WAIT_PIKA GUEST_ADDRESS(0x7000a8a370ull)
+#define MSG_WAIT GUEST_ADDRESS(0x7000a8a360ull)
 #define THROW_MAX 900
 static int throw_wait_hook(Cpu *c, uint64_t addr) {
     (void)addr;
@@ -1885,7 +1967,7 @@ static int throw_wait_hook(Cpu *c, uint64_t addr) {
 // scene's set in the same pack, ob0204_00_capture01.gfbanmcfg, has the throw's: absorb, close, fall, yure01-03, failure,
 // success. With the battle's set our sequence's motions were unknown names: the ball lay still, half in the ground (it
 // is modelled around its centre). While our throw's sequence runs, its ball gets the capture set.
-#define BALL_ANMCFG_PIKA GUEST_ADDRESS(0x7000aa2220ull)
+#define BALL_ANMCFG GUEST_ADDRESS(0x7000aa2210ull)
 static int ball_anmcfg_hook(Cpu *c, uint64_t addr) {
     (void)addr;
     if (!g_active || !c->x[0]) return 0;
@@ -1904,8 +1986,10 @@ static int ball_anmcfg_hook(Cpu *c, uint64_t addr) {
 // Research (setprop debug.lgpe.capstates 1; Pikachu 1.0.0): the capture scene's states. Each is an object the scene
 // keeps at [scene+0x760], made by one of 13 "enter state" functions (x0 = the scene) whose pointers sit together at
 // main+0x1606220: logged as they are entered.
-static const uint64_t k_cap_states[] = {0x70007d22c0, 0x70007d20e0, 0x70007d21d0, 0x70007d23b0, 0x70007d2700, 0x70007d2520, 0x70007d2610,
-                                        0x70007d2830, 0x70007d29b0, 0x70007d2aa0, 0x70007d2be0, 0x70007d2d30, 0x70007d2e20};
+// (Eevee 1.0.0 addresses, in the order of Pikachu's 0x70007d22c0, 20e0, 21d0, 23b0, 2700, 2520, 2610, 2830, 29b0, 2aa0,
+// 2be0, 2d30, 2e20)
+static const uint64_t k_cap_states[] = {0x70007d2290, 0x70007d20b0, 0x70007d21a0, 0x70007d2380, 0x70007d26d0, 0x70007d24f0, 0x70007d25e0,
+                                        0x70007d2800, 0x70007d2980, 0x70007d2a70, 0x70007d2bb0, 0x70007d2d00, 0x70007d2df0};
 static int capstate_hook(Cpu *c, uint64_t addr) {
     LOG("[wild] f%llu capture state %llx entered (scene %llx, lr %llx, was %llx)\n", (unsigned long long)renderer_game_frame(),
         (unsigned long long)(addr & 0xfffffffull), (unsigned long long)c->x[0],
@@ -1920,15 +2004,16 @@ static int capstate_hook(Cpu *c, uint64_t addr) {
 // chance!", ~6 s), f_70007d21d0 the menu and the throw, f_70007d22c0 the judge and the shakes (~10 s), f_70007d2520 the
 // result ("Gotcha!", the bonus list, the Pokédex, the nickname). The throw and its shakes were shown in the battle, so
 // the opening hands over to the result after CAP_SKIP_AT frames (its fade in is asked for in its first frames).
-#define SM_UPDATE_PIKA GUEST_ADDRESS(0x70007e5b40ull)
-#define CAP_OPENING_PIKA GUEST_ADDRESS(0x70007d20e0ull)
-#define CAP_RESULT_PIKA GUEST_ADDRESS(0x70007d2520ull)
+#define SM_UPDATE GUEST_ADDRESS(0x70007e5b10ull)
+// (the state pointers are read from the machine: compared with the running build's, rt_addr)
+#define CAP_OPENING GUEST_ADDRESS(0x70007d20b0ull)
+#define CAP_RESULT GUEST_ADDRESS(0x70007d24f0ull)
 #define CAP_SKIP_AT 5  // (1: no fade in, the result unseen on black; 10: the Pokémon and its ring seen for a moment)
 static int g_cap_734 = 1, g_cap_748 = 0, g_cap_skip_at = CAP_SKIP_AT;  // (research: setprop debug.lgpe.cap734 1..4, cap748 0..5, capskip 0..99)
 // The result's "Technique Bonus" (Pikachu 1.0.0): f_70007ebdf0 (x0 -> the handle at [scene+0x718]) answers a byte of
 // the first player's throw data ([f_70007e97b0(handle, 0) + 0x151f8] != 0), and the result gives the bonus when it is 0.
 // A plain throw leaves it 1; without a throw it is 0 and every skipped capture got the bonus. In ours it answers 1.
-#define CAP_TECHNIQUE_PIKA GUEST_ADDRESS(0x70007ebdf0ull)
+#define CAP_TECHNIQUE GUEST_ADDRESS(0x70007ebdc0ull)
 static int cap_technique_hook(Cpu *c, uint64_t addr) {
     (void)addr;
     if (!g_catch.catching || !g_catch.sure || !g_catch.skipped) return 0;
@@ -1949,7 +2034,7 @@ static int capture_sm_hook(Cpu *c, uint64_t addr) {
     if (dump && g_catch.catching) {
         uint64_t m = c->x[0];
         uint32_t t = R32(m, 0);
-        if (t <= 13 && R64(m, 0xf8 + 16 * t) == CAP_RESULT_PIKA && !g_catch.skipped) g_catch.skipped = true, cap_dump("at the game's own result", c->x[1]);
+        if (t <= 13 && R64(m, 0xf8 + 16 * t) == rt_addr(CAP_RESULT) && !g_catch.skipped) g_catch.skipped = true, cap_dump("at the game's own result", c->x[1]);
         return 0;
     }
     if (!g_catch.catching || !g_catch.sure || g_catch.skipped) return 0;
@@ -1966,9 +2051,9 @@ static int capture_sm_hook(Cpu *c, uint64_t addr) {
     }
 #endif
     uint32_t st = R32(sm, 0);
-    if (st > 13 || R64(sm, 0xf8 + 16 * st) != CAP_OPENING_PIKA || R32(sm, 4) != 0xffffffffu || R32(sm, 0x10) < (uint32_t)g_cap_skip_at) return 0;
+    if (st > 13 || R64(sm, 0xf8 + 16 * st) != rt_addr(CAP_OPENING) || R32(sm, 4) != 0xffffffffu || R32(sm, 0x10) < (uint32_t)g_cap_skip_at) return 0;
     for (uint32_t i = 0; i <= 13; i++)
-        if (R64(sm, 0xf8 + 16 * i) == CAP_RESULT_PIKA) {
+        if (R64(sm, 0xf8 + 16 * i) == rt_addr(CAP_RESULT)) {
             // The result reads what the throw left in the scene, and asserts two of them: [+0x748] below 6 (an index into a
             // table of main +0xf85000; -1 without a throw: the game stopped there) and [+0x734] in 1..4 (1 a plain throw,
             // 4 gave "Excellent Throw"). Set as a first, plain throw from the handheld leaves them (compared on the RP6,
@@ -1990,7 +2075,7 @@ static int capture_sm_hook(Cpu *c, uint64_t addr) {
                 memcpy(save, c->x, sizeof save);
                 c->sp = (sp - 0x40) & ~0xfull;
                 c->x[0] = R64(scene, 0x710), c->x[1] = c->sp + 0x10;
-                rt_call_original(c, GUEST_ADDRESS(0x7000800110ull));
+                rt_call_original(c, GUEST_ADDRESS(0x70008000e0ull));  // (Pikachu 0x7000800110)
                 uint64_t w = c->x[0];
                 memcpy(c->x, save, sizeof save);
                 c->x[30] = lr, c->sp = sp;
@@ -2017,19 +2102,19 @@ static int capture_sm_hook(Cpu *c, uint64_t addr) {
 // f_7000ac11f0 from the bag's 7 pockets with f_7000d2d870 (w0 = the list 0 / 1, w1 = the item) -> whether the item's
 // byte in bin/pokelib/item/battle_pocket.dat has the list's bit (1 medicine, 2 battle items). With the switch on the
 // lists are the balls and the catch berries. f_700075ee30 makes a bag screen (w1: 0 field, 1 battle, 2 capture, 3 shop).
-#define BATTLE_POCKET_PIKA GUEST_ADDRESS(0x7000d2d870ull)
-#define BAG_FRAME_NEW_PIKA GUEST_ADDRESS(0x700075ee30ull)
-#define BAG_LISTS_PIKA GUEST_ADDRESS(0x7000ac11f0ull)
+#define BATTLE_POCKET GUEST_ADDRESS(0x7000d2d860ull)
+#define BAG_FRAME_NEW GUEST_ADDRESS(0x700075ee90ull)
+#define BAG_LISTS GUEST_ADDRESS(0x7000ac11e0ull)
 static int g_catchbag = -1;            // (research: the catch items in every Bag screen of our battles)
 static int battle_pocket_hook(Cpu *c, uint64_t addr) {
     (void)addr;
     if (g_catchbag < 0) g_catchbag = test_switch("LARECOMP_WILDBATTLE_CATCHBAG", "catchbag");
     if (!g_active || (!g_catch_bag && !g_catchbag)) return 0;
     uint32_t list = (uint32_t)c->x[0], item = (uint32_t)c->x[1];
-    // (the screen's "use" asks too - f_700076bbxx, its calls return to 0x700076bc6c / bc90: an item of either list is
+    // (the screen's "use" asks too - f_700076bbxx, its calls return to 0x700076bccc / bcf0 (Pikachu 0x700076bc6c / bc90): an item of either list is
     // used on a party Pokémon, "Which Pokémon will you use it on?"; any other goes straight to the battle. A ball or a
     // berry isn't used on one of ours.)
-    if (c->x[30] == GUEST_ADDRESS(0x700076bc6cull) || c->x[30] == GUEST_ADDRESS(0x700076bc90ull)) {
+    if (c->x[30] == rt_addr(GUEST_ADDRESS(0x700076bcccull)) || c->x[30] == rt_addr(GUEST_ADDRESS(0x700076bcf0ull))) {
         c->x[0] = 0;
         return 1;
     }
@@ -2068,7 +2153,7 @@ static void berry_fed(Cpu *c) {
     uint64_t save[32], lr = c->x[30], sp = c->sp;
     memcpy(save, c->x, sizeof save);
     c->x[0] = g_bag_ui, c->x[1] = g_bag_out;
-    rt_call_original(c, BAG_LISTS_PIKA);
+    rt_call_original(c, BAG_LISTS);
     memcpy(c->x, save, sizeof save);
     c->x[30] = lr, c->sp = sp;
     berry_snapshot(now);
@@ -2089,7 +2174,7 @@ static bool catch_bag_open(Cpu *c, bool on) {
     uint64_t save[32], lr = c->x[30], sp = c->sp;
     memcpy(save, c->x, sizeof save);
     c->x[0] = g_bag_ui, c->x[1] = g_bag_out;
-    rt_call_original(c, BAG_LISTS_PIKA);
+    rt_call_original(c, BAG_LISTS);
     memcpy(c->x, save, sizeof save);
     c->x[30] = lr, c->sp = sp;
     return true;
@@ -2101,7 +2186,7 @@ static bool catch_bag_open(Cpu *c, bool on) {
 // caught!" (btl_std line 74, after the jingle) or lines 70..73 "Oh no! The Pokémon broke free!" .. "Gah! It was so
 // close, too!". Our throw's sequence plays before step 0 is let through. Caught: the battle ends with result 5, which
 // goes to the capture's result (battle_event_hook, capture_sm_hook).
-#define BALL_ACT_PIKA GUEST_ADDRESS(0x7000a61ed0ull)
+#define BALL_ACT GUEST_ADDRESS(0x7000a61ec0ull)
 
 // A nickname for the caught Pokemon (Pikachu 1.0.0). The game never offers one after a catch - no message file has the
 // question; a name is changed from the party's menu ("Change name"), which shows the system's keyboard
@@ -2113,8 +2198,8 @@ static bool catch_bag_open(Cpu *c, bool on) {
 // given to the capture's own Pokemon - its parameters are [W+0x80], W the capture object (capture_sm_hook), of the
 // party's class (vtable main +0x159c808) - before the capture's result registers it, so the result, the party and the
 // Box have it.
-#define SET_NICKNAME_PIKA GUEST_ADDRESS(0x7000727e00ull)
-#define POKE_PARAM_VTABLE_PIKA GUEST_ADDRESS(0x700159c808ull)
+#define SET_NICKNAME GUEST_ADDRESS(0x7000727e60ull)
+#define POKE_PARAM_VTABLE GUEST_ADDRESS(0x700159c808ull)  // (data: the same in both 1.0.0 builds)
 static const struct { const char *lang; const char16_t *ask; const char *title; } k_nick_text[] = {
     {"en", u"Give a nickname to the caught Pokémon?", "Nickname"},
     {"es", u"¿Quieres ponerle un mote\nal Pokémon atrapado?", "Mote"},
@@ -2157,7 +2242,7 @@ static void nickname_set(Cpu *c, uint64_t w) {
     uint64_t pp = R64(w, 0x80);
     size_t n = 0;
     while (g_nick[n]) n++;
-    if (!pp || (pp >> 32) < 0x20 || R64(pp, 0) != POKE_PARAM_VTABLE_PIKA || !R64(pp, 0x98)) {
+    if (!pp || (pp >> 32) < 0x20 || R64(pp, 0) != POKE_PARAM_VTABLE || !R64(pp, 0x98)) {
         LOG("[wild] the capture's Pokémon isn't where it was (%llx): no nickname\n", (unsigned long long)pp);
         memset(g_nick, 0, sizeof g_nick);
         return;
@@ -2172,7 +2257,7 @@ static void nickname_set(Cpu *c, uint64_t w) {
     memcpy(save, c->x, sizeof save);
     c->sp = (sp - 0x40) & ~0xfull;
     c->x[0] = pp, c->x[1] = (uint64_t)(uintptr_t)buf;
-    rt_call_original(c, SET_NICKNAME_PIKA);
+    rt_call_original(c, SET_NICKNAME);
     memcpy(c->x, save, sizeof save);
     c->x[30] = lr, c->sp = sp;
     LOG("[wild] the caught Pokémon's nickname is set (%u character(s))\n", (unsigned)n);
@@ -2225,12 +2310,12 @@ static void catch_fade_out(Cpu *c) {
 // left it playing, so the battle's end hung on its memory pool.
 // One frame of the question; true when it is over (answered, the name asked for if "Yes").
 static bool nickname_prompt(Cpu *c, uint64_t client) {
-    extern int rt_game_build(void);
+    extern bool rt_game_build_full(void);
     static int step;
     static uint64_t since;
     static uint32_t answer;
     uint64_t f = renderer_game_frame(), view = R64(client, 0x280), vt = view ? R64(view, 0) : 0;
-    if (rt_game_build() != 2 || !wildbattle_traditional_catch() || !vt || (!step && test_switch("LARECOMP_WILDBATTLE_NONICK", "nonick"))) {
+    if (!rt_game_build_full() || !wildbattle_traditional_catch() || !vt || (!step && test_switch("LARECOMP_WILDBATTLE_NONICK", "nonick"))) {
         step = 0;
         return true;
     }
@@ -2238,8 +2323,8 @@ static bool nickname_prompt(Cpu *c, uint64_t client) {
     if (step == 0) {
         memset(g_nick, 0, sizeof g_nick);
         g_nick_line = true, since = f;
-        call3(c, GUEST_ADDRESS(0x7000a6f010ull), client + 0x3cc, 1, 87);
-        call3(c, GUEST_ADDRESS(0x7000a6f060ull), client + 0x3cc, 0, 0);
+        call3(c, rt_addr(GUEST_ADDRESS(0x7000a6f000ull)), client + 0x3cc, 1, 87);  // (Pikachu 0x7000a6f010, a6f060)
+        call3(c, rt_addr(GUEST_ADDRESS(0x7000a6f050ull)), client + 0x3cc, 0, 0);
         call3(c, R64(vt, 0x1b0), view, client + 0x3cc, 0);
         R8(client, 0x273) = 1;  // (as the client does with its own lines)
         step = 1;
@@ -2392,6 +2477,7 @@ void wildbattle_configure(void) {
     if (g_available) {  // (the starter's send-out guard: every battle, with or without the mode)
         rt_register_fnhook(BATTLE_IS_STARTER, battle_starter_hook);
         rt_register_fnhook(BATTLE_MODEL_POKE, battle_model_hook);
+        rt_register_fnhook(WORLD_TICK, field_hook);  // (the ride look; and the mode's own work after its battles)
     }
     if (on) hook_all();
     g_enabled = on;
@@ -2439,10 +2525,17 @@ static void hook_all(void) {
     rt_register_fnhook(CLASS_A_DTOR1, dtor_hook);
     rt_register_fnhook(FADE_IN_FN, fade_log_hook);
     rt_register_fnhook(FADE_OUT_FN, fade_log_hook);
-    rt_register_fnhook(WORLD_TICK, field_hook);  // (the fade-in after a battle, and the battle again after a capture)
     rt_register_fnhook(STATIC_CTOR, ctor_hook);
     rt_register_fnhook(TABLE_LOOKUP, lookup_hook);
-    if (g_usecfg) { rt_register_fnhook(CONFIG_FROM_RECORD, config_hook); rt_register_fnhook(CONFIG_BUILD, build_hook); }
+    rt_register_fnhook(CONFIG_FROM_RECORD, config_hook);  // (the touched Pokémon's shininess and size, and LARECOMP_WILDBATTLE_USECFG)
+    g_test_shiny = test_switch("LARECOMP_WILDBATTLE_SHINY", "wildshiny");
+    {
+        const char *v = test_value("LARECOMP_WILDBATTLE_SIZE", "wildsize");
+        if (v && *v) g_test_size = atoi(v) < 0 ? -1 : atoi(v) > 255 ? 255 : atoi(v);
+    }
+    if (g_usecfg || g_test_shiny || g_test_size >= 0) rt_register_fnhook(CONFIG_BUILD, build_hook);
+    if (g_test_shiny || g_test_size >= 0)
+        LOG("[wild] test: wild Pokémon built from now on: shiny %s, size scalars %d (-1 = the game's)\n", g_test_shiny ? "forced" : "the game's", g_test_size);
     rt_register_fnhook(WILD_BUILDER, logpoke_hook);
 #ifdef _WIN32
     if (getenv("LARECOMP_WILDBATTLE_HPSCAN")) {
@@ -2478,14 +2571,14 @@ static void hook_all(void) {
     if (g_msg_log) rt_register_fnhook(MSG_LOAD, msgload_hook);
     if (g_state_log) rt_register_fnhook(STATIC_UPDATE, battle_event_hook);
     rt_register_fnhook(CAPTURE_AFTER_BATTLE, capture_hook);
-    {   // (research, stage E4: the battle's effect sequences; Pikachu 1.0.0 addresses)
-        extern int rt_game_build(void);
-        extern void rt_register_fnhook_raw(uint64_t addr, int (*fn)(Cpu *c, uint64_t addr));
-        if (rt_game_build() == 2 && !test_switch("LARECOMP_WILDBATTLE_NOCAPSKIP", "nocapskip")) rt_register_fnhook_raw(SM_UPDATE_PIKA, capture_sm_hook), rt_register_fnhook_raw(CAP_TECHNIQUE_PIKA, cap_technique_hook);
-        if (rt_game_build() == 2 && test_switch("LARECOMP_WILDBATTLE_CAPSTATES", "capstates"))
-            for (size_t i = 0; i < sizeof k_cap_states / sizeof *k_cap_states; i++) rt_register_fnhook_raw(GUEST_ADDRESS(k_cap_states[i]), capstate_hook);
-        if (rt_game_build() == 2) rt_register_fnhook_raw(EFFECT_LOAD_PIKA, effect_load_hook), rt_register_fnhook_raw(SEQ_PLAY_PIKA, seq_play_hook), rt_register_fnhook_raw(SEQ_REQUEST_PIKA, seq_request_hook), rt_register_fnhook_raw(MSG_WAIT_PIKA, throw_wait_hook), rt_register_fnhook_raw(BALL_ANMCFG_PIKA, ball_anmcfg_hook);
-        if (rt_game_build() == 2) rt_register_fnhook_raw(BATTLE_POCKET_PIKA, battle_pocket_hook), rt_register_fnhook_raw(BAG_FRAME_NEW_PIKA, bag_frame_hook), rt_register_fnhook_raw(BAG_LISTS_PIKA, bag_lists_hook), rt_register_fnhook_raw(BALL_ACT_PIKA, ball_act_hook);
+    {   // (catching in the battle: the throw's sequences, the capture skip, the catch Bag, the engine's ball - the hooks
+        // first written for Pikachu 1.0.0, both 1.0.0 builds since 2026-11-27)
+        extern bool rt_game_build_full(void);
+        if (rt_game_build_full() && !test_switch("LARECOMP_WILDBATTLE_NOCAPSKIP", "nocapskip")) rt_register_fnhook(SM_UPDATE, capture_sm_hook), rt_register_fnhook(CAP_TECHNIQUE, cap_technique_hook);
+        if (rt_game_build_full() && test_switch("LARECOMP_WILDBATTLE_CAPSTATES", "capstates"))
+            for (size_t i = 0; i < sizeof k_cap_states / sizeof *k_cap_states; i++) rt_register_fnhook(GUEST_ADDRESS(k_cap_states[i]), capstate_hook);
+        if (rt_game_build_full()) rt_register_fnhook(EFFECT_LOAD, effect_load_hook), rt_register_fnhook(SEQ_PLAY, seq_play_hook), rt_register_fnhook(SEQ_REQUEST, seq_request_hook), rt_register_fnhook(MSG_WAIT, throw_wait_hook), rt_register_fnhook(BALL_ANMCFG, ball_anmcfg_hook);
+        if (rt_game_build_full()) rt_register_fnhook(BATTLE_POCKET, battle_pocket_hook), rt_register_fnhook(BAG_FRAME_NEW, bag_frame_hook), rt_register_fnhook(BAG_LISTS, bag_lists_hook), rt_register_fnhook(BALL_ACT, ball_act_hook);
     }
     if (getenv("LARECOMP_WILDBATTLE_MENULOG")) { rt_register_fnhook(CMD_FRAME_NEW, cmdframe_hook); rt_register_fnhook(CMD_EVENT, cmdevent_hook); }
 #ifdef _WIN32

@@ -11,9 +11,7 @@ import android.view.MotionEvent;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 
-import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileReader;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
@@ -39,6 +37,7 @@ public final class GamePickerActivity extends Activity implements GamePickerView
     private final List<GamePickerView.Entry> entries = new ArrayList<>();
     private File games;
     private String playWhenShown;
+    private UpdatePrompt updates;
     private static boolean maliShown;  // (the warning once per process)
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refresh = this::refresh;
@@ -62,6 +61,9 @@ public final class GamePickerActivity extends Activity implements GamePickerView
         setContentView(picker);
         fullscreen();
         playWhenShown = in != null ? in.getStringExtra(EXTRA_PLAY) : null;
+        // (no update pop-up on the way into a game; installing would also end a running setup)
+        updates = new UpdatePrompt(this, () -> currentGame == null && !picker.busy() && !SetupStatus.read(this).alive());
+        if (playWhenShown == null && (in == null || !in.hasExtra("relaunchData"))) updates.check();
         relaunch(getIntent());
         if (!maliShown) {
             new Thread(() -> {
@@ -69,8 +71,8 @@ public final class GamePickerActivity extends Activity implements GamePickerView
                 runOnUiThread(() -> {
                     if (isDestroyed() || maliShown) return;
                     maliShown = true;
-                    picker.setMessage("This device has an Arm Mali GPU, which is not supported:\n"
-                                      + "the game may not start or may show broken graphics.");
+                    picker.setMessage("This device has an Arm Mali GPU, which has only preliminary support:\n"
+                                      + "expect bugs.");
                 });
             }, "lgpe-gpucheck").start();
         }
@@ -121,11 +123,13 @@ public final class GamePickerActivity extends Activity implements GamePickerView
             playWhenShown = null;
             for (GamePickerView.Entry e : entries) if (e.key.equals(key)) onChosen(e);
         }
+        updates.onResume();  // (after the lines above: not while a game is starting)
     }
 
     @Override
     protected void onPause() {
         handler.removeCallbacks(refresh);
+        if (updates != null) updates.onPause();
         super.onPause();
     }
 
@@ -153,15 +157,11 @@ public final class GamePickerActivity extends Activity implements GamePickerView
     private String activeKnownMod() {
         String id = ModImporter.KNOWN[0].id;
         if (!new File(ModImporter.modsDir(this), id + "/romfs").isDirectory()) return null;
-        try (BufferedReader r = new BufferedReader(new FileReader(new File(getFilesDir(), "larecomp.ini")))) {
-            for (String l; (l = r.readLine()) != null; ) {
-                l = l.trim();
-                if (!l.startsWith("mod") || !l.substring(3).trim().startsWith("=")) continue;
-                for (String m : l.substring(l.indexOf('=') + 1).split("\\|")) if (m.trim().equals(id)) return id;
-            }
-        } catch (IOException ignored) { }
-        return null;
+        return ModImporter.active(this).contains(id) ? id : null;
     }
+
+    @Override
+    public void onLicenses() { Licenses.show(this); }
 
     @Override
     public void onSetup(GamePickerView.Entry e) {
@@ -256,6 +256,7 @@ public final class GamePickerActivity extends Activity implements GamePickerView
     @Override
     protected void onDestroy() {
         staging.shutdown();
+        if (updates != null) updates.onDestroy();
         handler.removeCallbacks(refresh);
         super.onDestroy();
     }

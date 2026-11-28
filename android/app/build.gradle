@@ -37,8 +37,10 @@ android {
         applicationId 'dev.lgpe.port'
         minSdk 33
         targetSdk 34
-        versionCode 1
-        versionName '1.0'
+        // Raise both for every release: the app offers a release whose tag is a later versionName, and Android
+        // installs it only with a higher versionCode.
+        versionCode 2
+        versionName '1.1'
         ndk { abiFilters 'arm64-v8a' }
         buildConfigField 'String', 'GAMELIB_ID', "\"${gamelibId}\""
     }

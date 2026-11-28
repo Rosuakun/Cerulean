@@ -21,7 +21,7 @@ RELEASE_CFLAGS = '-march=armv8.2-a'
 # Generated files compiled at -O0, by the NSO they were generated from (module, build id hex): miscompiles found on
 # device. A stem names a chunk file of the current generator's split, so it only holds for that module build.
 UNOPTIMIZED = {
-    ('subsdk0', '7a7ca048269ec2e6ed9a2d812a951d9f2429d099000000000000000000000000'): ('subsdk0_289',),  # Pikachu 1.0.0
+    ('subsdk0', '7a7ca048269ec2e6ed9a2d812a951d9f2429d099000000000000000000000000'): ('subsdk0_289',),  # Pikachu and Eevee 1.0.0
 }
 ID_INPUTS = (
     'tools/gen.py', 'tools/lifter.py', 'tools/analyze.py', 'tools/nso.py',

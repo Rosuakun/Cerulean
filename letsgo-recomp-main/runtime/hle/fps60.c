@@ -30,6 +30,7 @@
 #include "../settings.h"
 
 void rt_register_fnhook(uint64_t addr, int (*fn)(Cpu *c, uint64_t addr));  // runtime/fnhook.c
+uint64_t rt_addr(uint64_t eevee);  // runtime/fnhook.c: an Eevee 1.0.0 address in the running build (0: not known there)
 void rt_call_original(Cpu *c, uint64_t addr);
 uint64_t renderer_game_frame(void);
 
@@ -79,8 +80,8 @@ static bool g_nonworld;  // (the world didn't update in the last frame: at 2 alw
 // A menu is open: a scene runs on a scene stack other than the field's. The X menu (vtable main+0x15ab420) and the save
 // screen (+0x15b0d20) each come as their own scene on that second stack; the field's stack keeps the field scene
 // (+0x154c978) under them. A cutscene stops the world without a scene there (Odin 3, debug.lgpe.stacklog, 2026-11-22).
-// Pikachu 1.0.0.
-#define FIELD_SCENE_VT_PIKA GUEST_ADDRESS(0x700154c978ull)
+// Both 1.0.0 builds (data: the same address in each).
+#define FIELD_SCENE_VT GUEST_ADDRESS(0x700154c978ull)
 static uint64_t g_field_stack;
 static volatile bool g_menu_open;
 // Not before the world's first update (the title, its Pikachu sequence, the intro): that runs on a path the holds below
@@ -132,8 +133,10 @@ void fps60_scene_begin(void) {
 
 static bool g_field_ran;  // the world's update ran since the last present
 static bool g_played;     // the world has updated at least once (before: the controller screen, the title, loading)
+static volatile uint64_t g_world_frame;  // the present the world last updated in (fps60_world_frame)
 static int field_hook(Cpu *c, uint64_t addr) {
     g_n_world++;
+    g_world_frame = renderer_game_frame();
     if (g_mark_scene) { g_mark_scene = false; g_world_back = (long)renderer_game_frame(); LOG("[scene] world again %ld\n", g_world_back); }
     g_field_ran = true;
     if (!g_played) LOG("[scene] the world's first update at present %llu (the title screen is over)\n", (unsigned long long)renderer_game_frame());
@@ -193,6 +196,11 @@ bool fps60_world(void) { return g_world; }
 // A menu (the Pokédex, the bag...): the world stopped and no battle or capture runs. Logic at 30, shown at 60 with the
 // in-between image (runtime/nvn/vulkan/exec.c); battles and captures get none (tried, left out: docs/HISTORICO.md 46).
 bool fps60_menu(void) { return g_on && g_played && !g_world && !g_special; }
+// What the game shows, for the touch controls' d-pad (runtime/hle/dpad_context.c), at any frame rate: a battle (not a
+// capture), a scene on a stack other than the field's (a menu), and the present the world last updated in (0: not yet).
+bool fps60_battle(void) { return g_scene && !g_capture; }
+bool fps60_menu_scene(void) { return g_menu_open; }
+uint64_t fps60_world_frame(void) { return g_world_frame; }
 // Before the world's first update this boot: the logos, the title screen (the logo with Pikachu or Eevee), loading
 // (runtime/nvn/vulkan/exec.c: SSAO at half its intensity, as in cutscenes)
 bool game_title(void) { return !g_played; }
@@ -244,11 +252,12 @@ static int slerp_hook(Cpu *c, uint64_t addr) {
 //  - so is every process's run (f_700013a1d0: state +0x6c 0 Init, 1 Update - vtable +0x48, 1 when it is over -,
 //    2 over; returns 0 while it runs): the encounter's event process (f_700031c1a0);
 //  - and the three scene timeline counters (rt_scene_tick).
-// The other update draws the scene again with the animations half a frame on. Pikachu 1.0.0's addresses.
-#define PROC_RUN_PIKA GUEST_ADDRESS(0x700013a1d0ull)
-// (these hooks are registered at Pikachu 1.0.0's raw addresses: on another build they let the function there run as it is)
-static bool pika(void) { extern int rt_game_build(void); return rt_game_build() == 2; }  // (GAME_BUILD_PIKACHU_100)
-#define SCENE_STACK_PIKA GUEST_ADDRESS(0x7000039af0ull)
+// The other update draws the scene again with the animations half a frame on. Eevee 1.0.0's addresses (the function
+// names in these notes are Pikachu 1.0.0's, where the research was done; runtime/fnhook.c has the pairs).
+#define PROC_RUN GUEST_ADDRESS(0x700013a200ull)
+// (Eevee 1.0.0 and Pikachu 1.0.0 only: Eevee 1.0.2's table lacks these hooks)
+static bool full_build(void) { extern bool rt_game_build_full(void); return rt_game_build_full(); }
+#define SCENE_STACK GUEST_ADDRESS(0x7000039af0ull)
 static unsigned long g_n_cap, g_n_cap_skip;
 static int g_charlog;  // (research: debug.lgpe.charlog, below)
 static bool half_update(void) { return scene60_now() && g_half; }
@@ -256,7 +265,7 @@ bool fps60_half_update(void) { return half_update(); }  // (runtime/hle/input.c:
 bool fps60_scene60_active(void) { return scene60_now(); }  // (runtime/nvn/vulkan/exec.c: objects the logic moves, smoothed)
 static int proc_run_hook(Cpu *c, uint64_t addr) {
     (void)addr;
-    if (!pika()) return 0;
+    if (!full_build()) return 0;
     uint32_t state = *(volatile uint32_t *)(uintptr_t)(c->x[0] + 0x6c);
     if (!half_update() || state >= 2) return 0;
     c->x[0] = 0;  // ("still running")
@@ -269,11 +278,11 @@ static int proc_run_hook(Cpu *c, uint64_t addr) {
 // which thread got there first (the stack started ~0.30 - 0.75 ms after the accessor; the list ran 0.47 - 1 ms). So on
 // an update with logic the stack's update waits for the list to have returned in this update, at most 2 ms (RP6,
 // 2026-11-17: uneven steps 46 - 53 % -> 1 - 2 %, no wait reached the limit; the stack starts ~0.1 ms later).
-// debug.lgpe.stackwait=0 (live) / LARECOMP_FPS60_STACKWAIT_OFF=1: not waited (to compare). Pikachu 1.0.0's address.
-#define TASKLIST_PIKA GUEST_ADDRESS(0x7000020c80ull)
+// debug.lgpe.stackwait=0 (live) / LARECOMP_FPS60_STACKWAIT_OFF=1: not waited (to compare). Eevee 1.0.0's address (the same in Pikachu 1.0.0).
+#define TASKLIST GUEST_ADDRESS(0x7000020c80ull)
 static volatile uint64_t g_tl_in_p = ~0ull, g_tl_out_p = ~0ull;  // (the present the list last started / returned in)
 static int tasklist_hook(Cpu *c, uint64_t addr) {
-    if (!pika()) return 0;
+    if (!full_build()) return 0;
     __atomic_store_n(&g_tl_in_p, renderer_game_frame(), __ATOMIC_RELEASE);
     rt_call_original(c, addr);
     __atomic_store_n(&g_tl_out_p, renderer_game_frame(), __ATOMIC_RELEASE);
@@ -293,8 +302,12 @@ static bool stackwait_on(void) {
     return !getenv("LARECOMP_FPS60_STACKWAIT_OFF");
 #endif
 }
+// The same race at 30 fps (every update has logic there): 0 / 1 / 2 steps in battle camera sweeps, seen on the Mali
+// tablet (Galaxy Tab A11+, 2026-11-28: a repeated image then a double step, with every present on time), so the wait
+// is made at 30 too. Not in the world at 60 or the scenes left at 30 while 60 fps is on (not measured there).
 static void stack_wait(void) {
-    if (!scene60_now() || g_half || !pika() || !stackwait_on()) return;
+    bool logic = scene60_now() ? !g_half : !g_on;
+    if (!logic || !full_build() || !stackwait_on()) return;
     uint64_t p = renderer_game_frame();
     if (__atomic_load_n(&g_tl_in_p, __ATOMIC_ACQUIRE) != p) return;  // (not started in this update: nothing to wait for)
     extern uint64_t plat_now_ns(void);
@@ -319,7 +332,7 @@ static void stack_log(uint8_t *m) {
         on = v[0] == '1';
     }
 #endif
-    if (!on || !pika()) return;
+    if (!on || !full_build()) return;
     static struct { uint64_t m, sig; } seen[8];
     uint64_t n = *(uint64_t *)(m + 0x108), sig = 0xcbf29ce484222325ull ^ n ^ ((uint64_t)*(uint32_t *)(m + 0x64) << 40);
     char buf[512];
@@ -343,18 +356,18 @@ static void stack_log(uint8_t *m) {
 static int scene_stack_hook(Cpu *c, uint64_t addr) {
     (void)addr;
     stack_log((uint8_t *)(uintptr_t)c->x[0]);
-    if (pika()) {  // (which stack is the field's, and whether another one runs a scene: g_menu_open)
+    if (full_build()) {  // (which stack is the field's, and whether another one runs a scene: g_menu_open)
         uint8_t *sm = (uint8_t *)(uintptr_t)c->x[0];
         uint64_t sn = *(uint64_t *)(sm + 0x108);
         if (sn && sn < 64) {
             uint64_t s0 = ((uint64_t *)(uintptr_t)*(uint64_t *)(sm + 0x100))[0];
-            if (s0 >= GUEST_LO && s0 < GUEST_HI && *(uint64_t *)(uintptr_t)s0 == FIELD_SCENE_VT_PIKA) g_field_stack = (uint64_t)(uintptr_t)sm;
+            if (s0 >= GUEST_LO && s0 < GUEST_HI && *(uint64_t *)(uintptr_t)s0 == FIELD_SCENE_VT) g_field_stack = (uint64_t)(uintptr_t)sm;
         }
         if (g_field_stack && (uint64_t)(uintptr_t)sm != g_field_stack) g_menu_open = sn > 0 && sn < 64;
     }
     stack_wait();
     if (scene60_now()) g_n_cap++;
-    if (!half_update() || !pika()) return 0;
+    if (!half_update() || !full_build()) return 0;
     uint8_t *m = (uint8_t *)(uintptr_t)c->x[0];
     uint64_t n = *(uint64_t *)(m + 0x108);
     {   // (research, debug.lgpe.charlog: why a scene's stack is or isn't held - once a second)
@@ -391,7 +404,7 @@ static int scene_stack_hook(Cpu *c, uint64_t addr) {
 // update, and the real one back at the present (before the next update's logic reads it); the update after shows where
 // it is - a move on every image, one 60th of a second behind. A cut (3 m or more, or the axes turned over ~25 degrees)
 // is shown as it is. LARECOMP_FPS60_CAM_OFF=1: not done (to compare).
-#define CAM_UPDATE_PIKA GUEST_ADDRESS(0x7000646070ull)
+#define CAM_UPDATE GUEST_ADDRESS(0x70006460d0ull)  // (Pikachu 0x7000646070)
 // What a move changes in the camera (measured): the view at +0x60, the view x projection at +0xe0 and the camera's
 // world matrix at +0x220 (its position at +0x250) in the update it moves in; +0x120, the view x projection of the
 // update before (for the motion vectors), one update later.
@@ -414,7 +427,7 @@ static int cam_update_hook(Cpu *c, uint64_t addr) {
     static int off = -1;
     if (off < 0) off = getenv("LARECOMP_FPS60_CAM_OFF") != NULL;
     uint64_t cam = c->x[0];
-    if (!scene60_now() || off || cam < GUEST_ADDRESS(0x7000000000ull) || !pika()) return 0;
+    if (!scene60_now() || off || cam < GUEST_ADDRESS(0x7000000000ull) || !full_build()) return 0;
     rt_call_original(c, addr);
     uint64_t f = renderer_game_frame() + 1;
     int slot = -1, freei = 0;
@@ -482,11 +495,12 @@ static int cam_update_hook(Cpu *c, uint64_t addr) {
 // occurrences as the round releases it, in order: what the searches would have erased. (The round's other entries
 // are not in them a moment longer; nothing the destructors were seen doing reads those vectors.)
 // debug.lgpe.resfast=0 (live): the game's own function. Calls of 3 ms or more are logged either way ("[resrel]").
-#define RES_RELEASE_PIKA GUEST_ADDRESS(0x700002ead0ull)
-#define RES_LOCK_PIKA GUEST_ADDRESS(0x7000d2fb98ull)
-#define RES_UNLOCK_PIKA GUEST_ADDRESS(0x7000d2fba8ull)
-#define RES_RESERVE_PIKA GUEST_ADDRESS(0x700002ed00ull)
-#define RES_INSERT_PIKA GUEST_ADDRESS(0x700002ee60ull)
+// (Eevee 1.0.0 addresses; guest_call doesn't translate: rt_addr. Pikachu's lock / unlock are 0x7000d2fb98 / d2fba8)
+#define RES_RELEASE GUEST_ADDRESS(0x700002ead0ull)
+#define RES_LOCK GUEST_ADDRESS(0x7000d2fb88ull)
+#define RES_UNLOCK GUEST_ADDRESS(0x7000d2fb98ull)
+#define RES_RESERVE GUEST_ADDRESS(0x700002ed00ull)
+#define RES_INSERT GUEST_ADDRESS(0x700002ee60ull)
 static bool res_fast_on(void) {
     static bool on = true;
 #ifdef __ANDROID__
@@ -548,8 +562,8 @@ static void res_release_fast(Cpu *c) {
     uint64_t m = c->x[0];
     uint64_t t = plat_now_ns(), t1;
     res_t_erase = res_t_dtor = res_t_free = res_t_dtor_max = res_dtor_max_fn = 0;
-    res_call1(c, RES_LOCK_PIKA, m + 0x1c0);
-    res_call1(c, RES_LOCK_PIKA, m + 0xe0);
+    res_call1(c, rt_addr(RES_LOCK), m + 0x1c0);
+    res_call1(c, rt_addr(RES_LOCK), m + 0xe0);
     res_t_lock = plat_now_ns() - t;
     volatile int32_t *pidx = (volatile int32_t *)(uintptr_t)*(volatile uint64_t *)(uintptr_t)(GUEST_ADDRESS(0x7000000000ull) + 0x15fb430);
     int32_t idx = *pidx;
@@ -583,9 +597,9 @@ static void res_release_fast(Cpu *c) {
             if (Q[0] != Q[1]) {
                 uint64_t capn = (P[2] - b0) / 8, qn = (Q[1] - Q[0]) / 8;
                 c->x[0] = pv, c->x[1] = capn < qn ? qn : capn;
-                guest_call(c, RES_RESERVE_PIKA);
+                guest_call(c, rt_addr(RES_RESERVE));
                 c->x[0] = pv, c->x[1] = P[0], c->x[2] = Q[0], c->x[3] = Q[1];
-                guest_call(c, RES_INSERT_PIKA);
+                guest_call(c, rt_addr(RES_INSERT));
                 Q[1] = Q[0];
                 nb = P[0], ne = P[1];
             } else nb = ne = b0;
@@ -594,13 +608,13 @@ static void res_release_fast(Cpu *c) {
         }
     }
     *pidx = 1 - *pidx;
-    res_call1(c, RES_UNLOCK_PIKA, m + 0xe0);
-    res_call1(c, RES_UNLOCK_PIKA, m + 0x1c0);
+    res_call1(c, rt_addr(RES_UNLOCK), m + 0xe0);
+    res_call1(c, rt_addr(RES_UNLOCK), m + 0x1c0);
 }
 static int res_release_hook(Cpu *c, uint64_t addr) {
     extern uint64_t plat_now_ns(void);
     uint64_t m = c->x[0];
-    if (m < GUEST_ADDRESS(0x7000000000ull) || !pika()) return 0;
+    if (m < GUEST_ADDRESS(0x7000000000ull) || !full_build()) return 0;
     int32_t idx = *(volatile int32_t *)(uintptr_t)*(volatile uint64_t *)(uintptr_t)(GUEST_ADDRESS(0x7000000000ull) + 0x15fb430);
     const uint64_t *q = (const uint64_t *)(uintptr_t)(m + 0x50 + 0x30 * (int64_t)(1 - idx));
     uint64_t pend = (q[1] - q[0]) / 8;
@@ -625,7 +639,7 @@ static int res_release_hook(Cpu *c, uint64_t addr) {
 // root motion to the position at +0xb0 - f_70005ed550). Once a second, for each character updated in a scene at 60:
 // N, the speed, and how often its position moved inside the update (animation) or between updates (the game's logic),
 // on in-between updates and on logic ones.
-#define CHAR_UPDATE_PIKA GUEST_ADDRESS(0x70005ed120ull)
+#define CHAR_UPDATE GUEST_ADDRESS(0x70005ed180ull)  // (Pikachu 0x70005ed120)
 static struct { uint64_t obj; float last[3]; uint32_t n, sp_bits; unsigned calls, in_h, in_l, out_h, out_l; } g_chr[48];
 static pthread_mutex_t g_chr_lock = PTHREAD_MUTEX_INITIALIZER;
 // debug.lgpe.charlog=2: which fields change between a character's updates or in them, on in-between updates and on
@@ -722,8 +736,8 @@ static bool charlog_on(void) {
 }
 // (charlog=2) the other functions that turn the step into animation frames (f_7000663600, f_7000664c70; called from
 // outside the characters' update - another model class, the Pokemon's?): the same scan on their x0
-#define ANIM_STEP_A_PIKA GUEST_ADDRESS(0x7000663600ull)
-#define ANIM_STEP_B_PIKA GUEST_ADDRESS(0x7000664c70ull)
+#define ANIM_STEP_A GUEST_ADDRESS(0x7000663660ull)  // (Pikachu 0x7000663600, 664c70)
+#define ANIM_STEP_B GUEST_ADDRESS(0x7000664cd0ull)
 static unsigned long g_anim_calls[2];
 // Experiment (debug.lgpe.animhalf=1, live): these models keep a whole frame number at [+0x430] + 0x110 (a copy at
 // [+0x470] + 0x20) that only the scene's logic moves - once a tick, so a motion posed from it (Pidgey's hop?) steps at
@@ -781,11 +795,10 @@ static void anim_frame_put_back(void) {
     }
     g_af_nput = 0;
 }
-static int anim_step_hook(Cpu *c, uint64_t addr) {
+static int anim_step(Cpu *c, uint64_t addr, bool b) {
     uint64_t o = c->x[0];
-    bool b = addr == ANIM_STEP_B_PIKA;
     g_anim_calls[b]++;
-    if (pika() && scene60_now() && cs_heap(o) && animhalf_on()) anim_frame_half(o);
+    if (full_build() && scene60_now() && cs_heap(o) && animhalf_on()) anim_frame_half(o);
     {   // Research (debug.lgpe.mattrace=<new token>, live): for 90 updates from then, each of these models' two blocks at
         // [+0x120] and [+0x168] (+0x40..+0x5c: a matrix's first rows?), before and after its update, with the kind of update
         static char last[PROP_VALUE_MAX];
@@ -799,7 +812,7 @@ static int anim_step_hook(Cpu *c, uint64_t addr) {
         }
 #endif
         uint64_t A = cs_heap(o) ? *(volatile uint64_t *)(uintptr_t)(o + 0x120) : 0, B = cs_heap(o) ? *(volatile uint64_t *)(uintptr_t)(o + 0x168) : 0;
-        if ((long)renderer_game_frame() < until && cs_heap(A) && cs_heap(B) && pika() && scene60_now()) {
+        if ((long)renderer_game_frame() < until && cs_heap(A) && cs_heap(B) && full_build() && scene60_now()) {
             const volatile float *a = (const volatile float *)(uintptr_t)(A + 0x40), *b = (const volatile float *)(uintptr_t)(B + 0x40);
             float a0[8], b0[8];
             for (int k = 0; k < 8; k++) a0[k] = a[k], b0[k] = b[k];
@@ -811,7 +824,7 @@ static int anim_step_hook(Cpu *c, uint64_t addr) {
             return 1;
         }
     }
-    if (!pika() || !scene60_now() || !cs_heap(o) || !charlog_on() || g_charlog != 2) return 0;
+    if (!full_build() || !scene60_now() || !cs_heap(o) || !charlog_on() || g_charlog != 2) return 0;
     bool h = g_half;
     pthread_mutex_lock(&g_chr_lock);
     int i = cs_slot(o, true);
@@ -827,9 +840,12 @@ static int anim_step_hook(Cpu *c, uint64_t addr) {
     pthread_mutex_unlock(&g_chr_lock);
     return 1;
 }
+// (one entry per function: which one it is, without looking the running build's address up on every call)
+static int anim_step_a_hook(Cpu *c, uint64_t addr) { return anim_step(c, addr, false); }
+static int anim_step_b_hook(Cpu *c, uint64_t addr) { return anim_step(c, addr, true); }
 static int char_update_hook(Cpu *c, uint64_t addr) {
     uint64_t o = c->x[0];
-    if (!pika() || !scene60_now() || o < GUEST_ADDRESS(0x7000000000ull) || !charlog_on()) return 0;
+    if (!full_build() || !scene60_now() || o < GUEST_ADDRESS(0x7000000000ull) || !charlog_on()) return 0;
     if (g_charlog == 2) {
         bool h = g_half;
         pthread_mutex_lock(&g_chr_lock);
@@ -931,17 +947,16 @@ static void hook_all(void) {
     if (hooked) return;
     hooked = true;
     rt_register_fnhook(FIELD_UPDATE, field_hook);
-    { extern void rt_register_fnhook_raw(uint64_t addr, int (*fn)(Cpu *c, uint64_t addr)); rt_register_fnhook_raw(RES_RELEASE_PIKA, res_release_hook); }
+    rt_register_fnhook(RES_RELEASE, res_release_hook);
     rt_register_fnhook(ENCOUNTER_SCENE, scene_hook);
     rt_register_fnhook(BATTLE_START, scene_hook);
     rt_register_fnhook(G_ACCESSOR, accessor_hook);
     if (g_scene60) {
-        extern void rt_register_fnhook_raw(uint64_t addr, int (*fn)(Cpu *c, uint64_t addr));
-        rt_register_fnhook_raw(PROC_RUN_PIKA, proc_run_hook), rt_register_fnhook_raw(SCENE_STACK_PIKA, scene_stack_hook);
-        rt_register_fnhook_raw(TASKLIST_PIKA, tasklist_hook);
-        rt_register_fnhook_raw(CAM_UPDATE_PIKA, cam_update_hook);
-        rt_register_fnhook_raw(CHAR_UPDATE_PIKA, char_update_hook);
-        rt_register_fnhook_raw(ANIM_STEP_A_PIKA, anim_step_hook), rt_register_fnhook_raw(ANIM_STEP_B_PIKA, anim_step_hook);
+        rt_register_fnhook(PROC_RUN, proc_run_hook), rt_register_fnhook(SCENE_STACK, scene_stack_hook);
+        rt_register_fnhook(TASKLIST, tasklist_hook);
+        rt_register_fnhook(CAM_UPDATE, cam_update_hook);
+        rt_register_fnhook(CHAR_UPDATE, char_update_hook);
+        rt_register_fnhook(ANIM_STEP_A, anim_step_a_hook), rt_register_fnhook(ANIM_STEP_B, anim_step_b_hook);
         LOG("[fps60] research: captures at 60 with their logic on every other update\n");
     }
     if (!getenv("LARECOMP_FPS60_NOWALKFIX")) {
@@ -1167,7 +1182,15 @@ void fps60_configure(void) {
     if (!rt_addr(FIELD_UPDATE)) g_on = g_all60 = false;
     if (g_on || g_stats || getenv("LARECOMP_INPUT_LOOP")) hook_all();
     // the world's update always: g_played tells the title screen (game_title) whatever the frame rate
-    else if (rt_addr(FIELD_UPDATE)) rt_register_fnhook(FIELD_UPDATE, field_hook);
+    else if (rt_addr(FIELD_UPDATE)) {
+        rt_register_fnhook(FIELD_UPDATE, field_hook);
+        // (and at 30 the state hooks fps60_battle / fps60_menu_scene read: off 60 fps they only set g_scene,
+        // g_capture, g_special and g_menu_open, which nothing reads at 30 but runtime/hle/dpad_context.c)
+        rt_register_fnhook(ENCOUNTER_SCENE, scene_hook);
+        rt_register_fnhook(BATTLE_START, scene_hook);
+        rt_register_fnhook(SCENE_STACK, scene_stack_hook);
+        rt_register_fnhook(TASKLIST, tasklist_hook);  // (stack_wait: the battle camera's race, at 30 too)
+    }
     g_world = true, g_special = g_scene = g_played = false;
     if (g_on) LOG("[fps60] on: the world at %d, menus, battles and captures at 30\n", g_rate);
 }

@@ -1,0 +1,11 @@
+Cerulean 1.1
+
+- Partner Pokémon now jump off your shoulder when they battle wild Pokémon, and no longer stay on it.
+- Mali GPUs: texture and frame pacing fixes. Tested on a G615 MC2: 30 fps at 1080p (Docked).
+- Touch controls (new): set up in the sidebar. They fade quickly, and the stick turns into a d-pad in battles and menus.
+- Traditional Wild Battles and Catching now work on Eevee 1.0.0.
+- Better Chaining (new option). Shiny and size now carry into wild battles.
+- Smoother battle camera at 30 fps.
+- Save import and export: hold a game, then Save data.
+- Update notices: Cerulean can install new versions for you.
+- Licenses screen added.

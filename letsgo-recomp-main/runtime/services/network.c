@@ -74,22 +74,23 @@ SERVICE("ssl", ssl) {
 // bsd:u (sockets) and ldn:u (local wireless) are in sockets.c and ldn.c.
 
 // ------------------------------------------------------------------ test switch: Communicate unlocked
-// For testing local wireless on an early save (Pikachu 1.0.0 only): debug.lgpe.commforce=1 at boot (Android) or
+// For testing local wireless on an early save (Eevee and Pikachu 1.0.0): debug.lgpe.commforce=1 at boot (Android) or
 // LARECOMP_COMM_FORCE=1. The X menu (f_700092b850) enables its 4th icon, Communicate, as
-// [menu+0x2c3] = ([state+0xc88] != 0) & CheckFlag(flags, 0x5a7c7f4806373534) (main_230.c, after 0x700092b9e0), with
-// CheckFlag = f_70001c3f80 (x0 = the flags, x1 = the flag's hash). The hook answers that flag as set wherever it is read,
+// [menu+0x2c3] = ([state+0xc88] != 0) & CheckFlag(flags, 0x5a7c7f4806373534) (Pikachu main_230.c, after 0x700092b9e0),
+// with CheckFlag = f_70001c3fb0 (Pikachu f_70001c3f80; x0 = the flags, x1 = the flag's hash). The hook answers that flag as set wherever it is read,
 // and for the menu's call also turns the first half (kept in the caller's w24) true. Nothing is written to the save.
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
 #endif
 #define COMM_FLAG 0x5a7c7f4806373534ull
-#define CHECK_FLAG_PIKA GUEST_ADDRESS(0x70001c3f80ull)
-#define MENU_COMM_RET_PIKA GUEST_ADDRESS(0x700092ba00ull)  // the return address of the menu's call for this flag
+#define CHECK_FLAG GUEST_ADDRESS(0x70001c3fb0ull)
+#define MENU_COMM_RET GUEST_ADDRESS(0x700092b9f0ull)  // the return address of the menu's call for this flag (Eevee addresses)
+uint64_t rt_addr(uint64_t eevee);  // runtime/fnhook.c: the running build's address
 
 static int comm_flag_hook(Cpu *c, uint64_t addr) {
     (void)addr;
     if (c->x[1] != COMM_FLAG) return 0;
-    if (c->x[30] == MENU_COMM_RET_PIKA) {
+    if (c->x[30] == rt_addr(MENU_COMM_RET)) {
         LOG("[ldn] test: Communicate forced on in the X menu (state byte was %s)\n", (uint32_t)c->x[24] ? "set" : "clear");
         c->x[24] = 1;
     }
@@ -98,8 +99,8 @@ static int comm_flag_hook(Cpu *c, uint64_t addr) {
 }
 
 void network_configure(void) {
-    extern int rt_game_build(void);
-    extern void rt_register_fnhook_raw(uint64_t addr, int (*fn)(Cpu *c, uint64_t addr));
+    extern bool rt_game_build_full(void);
+    extern void rt_register_fnhook(uint64_t addr, int (*fn)(Cpu *c, uint64_t addr));
     static bool hooked;
     const char *e = getenv("LARECOMP_COMM_FORCE");
     bool on = e && *e && atoi(e) != 0;
@@ -108,8 +109,8 @@ void network_configure(void) {
     __system_property_get("debug.lgpe.commforce", v);
     if (*v) on = atoi(v) != 0;
 #endif
-    if (!on || hooked || rt_game_build() != 2) return;
+    if (!on || hooked || !rt_game_build_full()) return;
     hooked = true;
-    rt_register_fnhook_raw(CHECK_FLAG_PIKA, comm_flag_hook);
+    rt_register_fnhook(CHECK_FLAG, comm_flag_hook);
     LOG("[ldn] test switch: Communicate unlocked (commforce)\n");
 }

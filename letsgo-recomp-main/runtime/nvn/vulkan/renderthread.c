@@ -85,6 +85,7 @@ typedef struct {
     int kind;
     uint64_t handle, dirty;
     NvnTexture *tex;
+    int crop[4];  // (RJ_PRESENT: the window crop when it was presented)
     void (*fn)(void *);
     void *arg;
     volatile int *done;
@@ -129,7 +130,7 @@ static void run(Job *j) {
         backend_execute(j->handle);
         backend_set_dirty_limit(0);
         break;
-    case RJ_PRESENT: backend_present(j->tex); break;
+    case RJ_PRESENT: backend_present(j->tex, j->crop); break;
     case RJ_CALL: j->fn(j->arg); break;
     }
 }
@@ -219,9 +220,9 @@ void rt_submit(uint64_t handle) {
 
 // Game thread: the frame's present. The window shows it when the render thread gets there; the game's own bookkeeping that a
 // present used to run at its end (scripted input, function profile, reboot tests) happens here, in the game's order.
-void rt_present(NvnTexture *t) {
+void rt_present(NvnTexture *t, const int crop[4]) {
     if (!t) return;
-    if (!rt_active()) { backend_present(t); return; }
+    if (!rt_active()) { backend_present(t, crop); return; }
     // Frame interpolation replays the frame's command lists at its present (exec.c vk_interp_replay): the game may not
     // write them again for the frame after the next until then, so it runs one present ahead instead of two (with two,
     // its next-but-one frame went into the memory being replayed: a crash in the replay)
@@ -233,6 +234,7 @@ void rt_present(NvnTexture *t) {
     pres_enq++;
     pthread_mutex_unlock(&lk);
     Job j = {.kind = RJ_PRESENT, .tex = t};
+    memcpy(j.crop, crop, sizeof j.crop);
     push(j);
     uint64_t n = __atomic_add_fetch(&game_frames, 1, __ATOMIC_RELAXED);
     input_frame(n);

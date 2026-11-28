@@ -94,7 +94,7 @@ def find_ninja(given):
 def find_hactool(given):
     if given:
         if Path(given).is_file():
-            return Path(given)
+            return Path(given).resolve()  # (a bare relative name is not found by CreateProcess)
         raise SetupError(f'hactool not found at {given}')
     which = shutil.which('hactool')
     for path in ([Path(which)] if which else []) + [Path(__file__).resolve().parent / 'hactool.exe',
@@ -175,9 +175,9 @@ def safe_lines(output, limit=12):
     return '\n'.join('  ' + l for l in (warn or lines)[-limit:]) or '  (no readable message)'
 
 
-def nca_info(tool, keys, nca, env):
+def nca_info(tool, keys, nca, env, extra=()):
     """(content type, title id, whether the content key is unknown: a rights-id title without its title.keys entry)."""
-    info = hactool(tool, keys, ['-i', '-t', 'nca', nca], env=env)
+    info = hactool(tool, keys, [*extra, '-i', '-t', 'nca', nca], env=env)
     content = re.search(r'^Content Type:\s*(\w+)', info, re.M)
     title = re.search(r'^Title ID:\s*([0-9A-Fa-f]{16})', info, re.M)
     no_titlekey = bool(re.search(r'^Titlekey:\s*Unknown|Unable to match rights id', info, re.M | re.I))
@@ -196,6 +196,20 @@ def hactool_env(keys):
     return env
 
 
+def ticket_titlekey(contents):
+    """hactool's --titlekey argument from the dump's own ticket (an .nsp usually carries one): the encrypted title key
+    of a common ticket, which hactool decrypts with the console's titlekek. Empty when there is not exactly one common
+    ticket (title.keys is then the only source)."""
+    keys = []
+    for tik in contents.glob('*.tik'):
+        data = tik.read_bytes()
+        # (signature type 0x10004 = RSA-2048: 0x140 bytes of signature and padding, then the ticket data; title key
+        # block at data +0x40, key type at data +0x141: 0 common, 1 personalized - only a common one can be used)
+        if len(data) >= 0x2c0 and int.from_bytes(data[0:4], 'little') == 0x10004 and data[0x281] == 0:
+            keys.append(data[0x180:0x190].hex())
+    return [f'--titlekey={keys[0]}'] if len(keys) == 1 else []
+
+
 def extract_dump(dump, keys, tool, work, package):
     """Program NCA of an .xci/.nsp -> package/exefs and package/romfs.bin."""
     env = hactool_env(keys)
@@ -211,8 +225,9 @@ def extract_dump(dump, keys, tool, work, package):
         hactool(tool, keys, ['-t', 'pfs0', f'--outdir={contents}', dump], env=env)
     try:
         program, readable = None, 0
+        titlekey = ticket_titlekey(contents)  # (never printed: hactool's errors show only the file name)
         for nca in sorted(contents.glob('*.nca')):
-            content, title, no_titlekey = nca_info(tool, keys, nca, env)
+            content, title, no_titlekey = nca_info(tool, keys, nca, env, titlekey)
             readable += bool(content)
             if content.lower() == 'program' and title in TITLES:  # (the base game: an update has another id)
                 program = (nca, title, no_titlekey)
@@ -232,8 +247,8 @@ def extract_dump(dump, keys, tool, work, package):
             shutil.rmtree(package / 'exefs')
         # (an earlier run's romfs.bin can be a hard link to the user's own file: never write through it)
         (package / 'romfs.bin').unlink(missing_ok=True)
-        hactool(tool, keys, ['-t', 'nca', f'--exefsdir={package / "exefs"}', f'--romfs={package / "romfs.bin"}', nca],
-                env=env)
+        hactool(tool, keys, [*titlekey, '-t', 'nca', f'--exefsdir={package / "exefs"}',
+                             f'--romfs={package / "romfs.bin"}', nca], env=env)
     finally:
         shutil.rmtree(contents, ignore_errors=True)
 

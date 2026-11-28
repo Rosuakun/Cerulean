@@ -23,6 +23,7 @@
 #include "../../platform.h"
 #include "shaders.h"
 #include "vk.h"
+#include "swdec.h"
 #include "../renderer.h"
 #include "../../settings.h"
 #include "fsr3.h"
@@ -1679,6 +1680,12 @@ const char *renderer_stats(void) {
         unsigned gh = atomic_exchange(&maxwell_glc_hits, 0), gs = atomic_exchange(&maxwell_glc_stores, 0);
         size_t n = strlen(stats_text);
         if (gh || gs) snprintf(stats_text + n, sizeof stats_text - n, " | glsl cache %u read, %u stored", gh, gs);
+        {   // CPU decode of textures the GPU cannot sample (swdec.c: BC on Mali)
+            uint64_t dns, dbytes;
+            vk_swdec_stats(&dns, &dbytes);
+            n = strlen(stats_text);
+            if (dbytes) snprintf(stats_text + n, sizeof stats_text - n, " | cpu decode %.1f MB in %.0f ms", dbytes / 1048576.0, dns / 1e6);
+        }
     }
     stat_feedback_copies = stat_upload_bytes = stat_shader_wait_ns = 0;
     if (g_exp_count[0] | g_exp_count[1] | g_exp_count[2] | g_exp_count[3]) {
@@ -6568,13 +6575,30 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     if (b->font_k > 1) return;  // (a glyph cache drawn at K x: its glyphs come from that copy, textures.c)
     renderer_mark_gpu_owned(t);
     if (b->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) return;
-    if (b->astc_bw) {  // (blocks would need the CPU decode: not seen in the game yet)
-        static int nlog;
-        if (nlog++ < 5) LOG("[vk] buffer -> ASTC texture copy skipped (%ux%u)\n", t->width, t->height);
-        return;
-    }
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t hb = ((uint32_t)rg[4] + fi->bh - 1) / fi->bh, wb = ((uint32_t)rg[3] + fi->bw - 1) / fi->bw;
+    if (b->swdec) {  // a compressed format the GPU can't sample (BC on Mali): the copied blocks decoded, slice by slice
+        uint32_t nslices = (uint32_t)rg[5], pw = wb * fi->bw, ph = hb * fi->bh;
+        uint64_t in_row = (uint64_t)wb * fi->bpb, out_slice = (uint64_t)pw * ph * vk_swdec_texel_bytes(b->swdec);
+        uint8_t *blocks = malloc(in_row * hb);
+        if (!blocks) return;
+        VkCommandBuffer dcb = vk_cmd();
+        vk_full_barrier(dcb);
+        VkSpan ds = vk_transient(out_slice * nslices, 16);
+        for (uint32_t z = 0; z < nslices; z++) {
+            for (uint32_t y = 0; y < hb; y++)
+                memcpy(blocks + y * in_row, (const uint8_t *)(uintptr_t)(src + (uint64_t)z * img + (uint64_t)y * row), in_row);
+            vk_swdec_decode(b->swdec, blocks, wb, hb, (uint8_t *)ds.ptr + z * out_slice);
+        }
+        free(blocks);
+        VkBufferImageCopy dc = {.bufferOffset = ds.off, .bufferRowLength = pw, .bufferImageHeight = ph,
+                                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)level, array ? (uint32_t)rg[2] : 0,
+                                                     array ? nslices : 1},
+                                .imageOffset = {rg[0], rg[1], array ? 0 : rg[2]},
+                                .imageExtent = {(uint32_t)rg[3], (uint32_t)rg[4], array ? 1 : nslices}};
+        vkCmdCopyBufferToImage(dcb, ds.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &dc);
+        return;
+    }
     uint32_t out_bpb = fi->bpb == 3 ? 4 : fi->bpb;
     uint32_t nz = (uint32_t)rg[5];
     VkCommandBuffer cb = vk_cmd();
@@ -6607,6 +6631,11 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     copy_region_dims(t, src, &fi, rg, &level, &row, &img);
     if (!fi || !fi->bpb || fi->bpb == 3 || row % fi->bpb) return;
     TexBackend *b = vk_tex(t, false);
+    if (b->swdec) {  // (decoded texels, not the guest's blocks: nothing the CPU could read back as its own format)
+        static int nlog;
+        if (nlog++ < 5) LOG("[vk] texture -> buffer copy of a CPU-decoded texture skipped (%ux%u fmt %#x)\n", t->width, t->height, t->format);
+        return;
+    }
     float tsx, tsy;
     renderer_texture_scale(t, &tsx, &tsy);
     VkCommandBuffer cb = vk_cmd();

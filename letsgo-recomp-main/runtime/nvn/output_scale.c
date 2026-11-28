@@ -99,8 +99,10 @@ double output_scale_dynamic_factor(void) { return g_dyn; }
 static double g_last_sx, g_last_sy;
 void output_scale_last(double *sx, double *sy) { *sx = g_last_sx, *sy = g_last_sy; }
 
-void output_scale(double dw, double dh, bool reshape_allowed, double now, double gpu_ms, OutScale *o) {
+void output_scale(double dw, double dh, bool reshape_allowed, double now, double gpu_ms, double content, OutScale *o) {
     double fit = fmin(dw / 1920.0, dh / 1080.0);
+    // lines of the game's image per target line at 1x: the choices below are for the image, the scale for its targets
+    double per_line = content > 0.05 && content <= 1.0 ? 1.0 / content : 1.0;
     static double forced = -1, wide_test = -1;
     if (forced < 0) forced = getenv("LARECOMP_SCALE") ? atof(getenv("LARECOMP_SCALE")) : 0;
     if (wide_test < 0) wide_test = getenv("LARECOMP_WIDE_TEST") ? atof(getenv("LARECOMP_WIDE_TEST")) : 0;
@@ -112,13 +114,13 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     int mode = g_settings.res_mode;
     if (forced > 0) h = forced;
     // FSR 3.1: the window's resolution divided by its preset's ratio (the launcher's choice does not apply)
-    else if (g_settings.upscaler == UPSCALE_FSR3) h = (reshape ? dh / 1080.0 : fit) / settings_fsr3_ratio();
-    else if (g_settings.res_height > 0) h = g_settings.res_height / 1080.0;  // (the launcher's choice)
+    else if (g_settings.upscaler == UPSCALE_FSR3) h = (reshape ? dh / 1080.0 : fit) / settings_fsr3_ratio() * per_line;
+    else if (g_settings.res_height > 0) h = g_settings.res_height / 1080.0 * per_line;  // (the launcher's choice)
     else if (mode >= 1 && mode <= 8) h = mode;
     else {
-        h = reshape ? dh / 1080.0 : fit;  // Match display
+        h = (reshape ? dh / 1080.0 : fit) * per_line;  // Match display
         // Cerulean's Handheld profile: the Switch's handheld screen, 720 lines at most (scaled up to the display)
-        if (g_settings.handheld) h = fmin(h, 720.0 / 1080.0);
+        if (g_settings.handheld) h = fmin(h, 720.0 / 1080.0 * per_line);
         static int was_dynamic = -1;
         if ((mode == RES_DYNAMIC) != was_dynamic) {  // (switched on again: from the full resolution, a fresh window)
             if (mode == RES_DYNAMIC && was_dynamic == 0) g_dyn = 1.0, g_dyn_target_ms = 0, g_dyn_probe_wait = 5.0;
@@ -140,7 +142,7 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     double cap = fmin(MAX_TEX / (1920.0 * sx), MAX_TEX / (1080.0 * sy));
     if (cap < 1.0) { sx *= cap; sy *= cap; }
     o->sx = sx; o->sy = sy; o->shape = shape;
-    g_last_sx = sx, g_last_sy = sy;
+    g_last_sx = sx / per_line, g_last_sy = sy / per_line;
     // where the image goes in the window: fills it when reshaped, else a fitted 16:9 box
     if (reshape) { o->vw = dw; o->vh = dh; }
     else { o->vw = 1920.0 * fit; o->vh = 1080.0 * fit; }

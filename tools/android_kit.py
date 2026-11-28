@@ -14,7 +14,7 @@ generator (letsgo-recomp-main/tools/gen.py) with CPython and compiles its C with
                                clang/lib/clang/21/      clang's headers and builtins
                                sysroot/                 the NDK's C headers and the libc/libm/libdl stubs for one API level
   <out>/assets/setup-kit.version   the zip's SHA-256 (the app unpacks again only when it changes)
-  <out>/assets/licenses/     the licenses of what the kit carries
+  <out>/assets/licenses/     the notices and license texts of everything in the APK (the app shows them)
   <out>/python-dev/          Python's headers and libpython3.15.so, for linking the Python launcher (android/native/)
 
 The game library id (build_android_gamelib.library_id) is the contract between the runtime, the device's build and
@@ -49,6 +49,35 @@ DYNLOAD_SKIP = ('_test', '_xxtestfuzz', 'xxlimited', 'xxsubtype', '_ctypes_test'
                 '_remote_debugging.')
 HACTOOL = UPSTREAM / 'third_party/hactool'
 ZIP_DATE = (2026, 1, 1, 0, 0, 0)
+# The license texts of Cerulean and the app's own libraries (assets/licenses/<name>.txt, listed in
+# android/THIRD_PARTY_NOTICES.md) that are in this repository. android/licenses/ holds those of the dependencies that
+# are not.
+LICENSES = {
+    'Cerulean-GPL-3.0': 'LICENSE',
+    'LetsGoRecomp': 'letsgo-recomp-main/LICENSE',
+    'LASRecomp': 'letsgo-recomp-main/LICENSE-LASRecomp',
+    'volk': 'letsgo-recomp-main/third_party/volk/LICENSE.md',
+    'libadrenotools': 'letsgo-recomp-main/third_party/libadrenotools/LICENSE',
+    'linkernsbypass': 'letsgo-recomp-main/third_party/libadrenotools/lib/linkernsbypass/LICENSE',
+    'imgui': 'letsgo-recomp-main/third_party/imgui/LICENSE.txt',
+    'SMAA': 'letsgo-recomp-main/third_party/smaa/LICENSE.txt',
+    'bcdec': 'letsgo-recomp-main/third_party/bcdec/LICENSE.txt',
+    'FidelityFX': 'letsgo-recomp-main/third_party/fidelityfx/LICENSE.txt',
+}
+
+
+def source_licenses():
+    """{name: bytes}: LICENSES, android/licenses/, and the texts that only exist inside a source file."""
+    texts = {name: (ROOT / path).read_bytes() for name, path in LICENSES.items()}
+    texts.update({f.stem: f.read_bytes() for f in (ROOT / 'android/licenses').glob('*.txt')})
+    # (the comment at the top of the file)
+    for name, source in (('lz4', 'lz4.c'), ('cJSON', 'cJSON.c'), ('ConvertUTF', 'ConvertUTF.c')):
+        data = (HACTOOL / source).read_bytes()
+        texts[name] = data[:data.index(b'*/') + 2] + b'\n'
+    # (the license section at the end of stb_image.h; the other stb headers carry the same one)
+    stb = (UPSTREAM / 'third_party/stb/stb_image.h').read_bytes()
+    texts['stb'] = stb[stb.rindex(b'This software is available under 2 licenses'):].split(b'*/')[0]
+    return texts
 
 
 def generator_files():
@@ -132,6 +161,8 @@ def build(ndk, out, clang_cache, python_package):
     version = write_zip(out / 'assets' / 'setup-kit.zip', files)
     clang_kit.write_if_changed(out / 'assets' / 'setup-kit.version', (version + '\n').encode('ascii'))
     licenses = out / 'assets' / 'licenses'
+    for name, data in source_licenses().items():
+        clang_kit.write_if_changed(licenses / f'{name}.txt', data)
     for name, data in compiler_licenses.items():
         (licenses / name).parent.mkdir(parents=True, exist_ok=True)
         clang_kit.write_if_changed(licenses / name, data)

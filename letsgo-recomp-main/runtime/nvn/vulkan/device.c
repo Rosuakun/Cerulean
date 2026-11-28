@@ -1005,15 +1005,20 @@ uint64_t vk_frame_counter(void) { return g_frame_counter; }
 static float g_shot_crop[4] = {0, 0, 1, 1};
 static double last_fps_time;
 static NvnTexture *g_last_presented;
+// The game's window crop for the last present (nvnWindowSetCrop, texels; w or h 0: the whole texture) and the same as a
+// share of the texture (uv origin and size). The game sets one when it runs handheld: 1280 x 720 of its 1920 x 1080
+// window textures. Kept images presented later (exec.c's in-between frames) use the crop of the newest present.
+static int g_last_crop[4];
+static float g_present_uv[4] = {0, 0, 1, 1};
 
 const float *vk_shot_crop(void) { return g_shot_crop; }
 
-void backend_present(NvnTexture *t);
+void backend_present(NvnTexture *t, const int crop[4]);
 void backend_represent(void);
 static void represent_job(void *unused) { (void)unused; backend_represent(); }
 void backend_represent(void) {
     if (rt_active() && !rt_on_render_thread()) { rt_call(represent_job, NULL); return; }  // (the keyboard dialog: game thread)
-    if (g_last_presented) backend_present(g_last_presented);
+    if (g_last_presented) backend_present(g_last_presented, g_last_crop);
     else SDL_Delay(16);
 }
 
@@ -1052,9 +1057,10 @@ static void present_image(TexBackend *b, bool final, int image, int nimg, uint64
             g0 = g;
         }
 #endif
-        output_scale(dw, dh, false, SDL_GetTicksNS() / 1e9, gpu_ms, &os);
+        output_scale(dw, dh, false, SDL_GetTicksNS() / 1e9, gpu_ms, g_present_uv[3], &os);
         double sx = os.sx, sy = os.sy, vx = os.vx, vy = os.vy, vw = os.vw, vh = os.vh;
-        float crop[4] = {0, 0, 1, 1};  // uv origin and size: the whole image
+        float crop[4];  // uv origin and size: the game's window crop (the whole image without one)
+        memcpy(crop, g_present_uv, sizeof crop);
         {   // where the game image is in the window (pixels): the mouse as a finger on the touch screen (hle/input.c)
             extern double g_present_rect[4];
             g_present_rect[0] = vx, g_present_rect[1] = vy, g_present_rect[2] = vw, g_present_rect[3] = vh;
@@ -1317,7 +1323,7 @@ static void pending_wait_all(void) {
     }
 }
 
-void backend_present(NvnTexture *t) {
+void backend_present(NvnTexture *t, const int crop[4]) {
     {   // (LARECOMP_HEAL_KEYS research key F5: every texture re-checks its memory)
         extern volatile int g_heal_tex;
         extern void backend_pool_written(uint64_t addr, uint64_t size);
@@ -1330,6 +1336,19 @@ void backend_present(NvnTexture *t) {
 #ifdef __ANDROID__
     if (perf_pace_locked() != sc_locked && g_vk.swapchain) g_sc_stale = true, pace_target = 0;  // (A/B: FIFO <-> mailbox)
 #endif
+    if (crop != g_last_crop) memcpy(g_last_crop, crop, sizeof g_last_crop);
+    {   // the crop as a share of the texture (texels of the game's size: the same share of a scaled allocation)
+        float tw = t->width ? (float)t->width : 1, th = t->height ? (float)t->height : 1;
+        float x = (float)crop[0] / tw, y = (float)crop[1] / th, w = (float)crop[2] / tw, h = (float)crop[3] / th;
+        bool whole = crop[2] <= 0 || crop[3] <= 0 || x < 0 || y < 0 || x + w > 1.0001f || y + h > 1.0001f;
+        float uv[4] = {whole ? 0 : x, whole ? 0 : y, whole ? 1 : w, whole ? 1 : h};
+        if (memcmp(uv, g_present_uv, sizeof uv)) {
+            static int nlog;
+            if (nlog++ < 8) LOG("[vk] window crop %d,%d %dx%d of %ux%u%s\n", crop[0], crop[1], crop[2], crop[3], t->width, t->height,
+                                whole ? " (the whole texture)" : "");
+            memcpy(g_present_uv, uv, sizeof uv);
+        }
+    }
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
     vk_end_pass();

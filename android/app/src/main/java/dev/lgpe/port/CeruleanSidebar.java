@@ -30,18 +30,20 @@ import java.util.List;
  * game's surface, so the game's renderer does no work for it. While it is open the game's controls are held at rest by
  * the runtime (runtime/cerulean.c); the keys and sticks still reach SDL, so nothing is left pressed when it closes.
  *
- * Sections: Gameplay (the wild battle switches), Display (frame rate, Docked / Handheld profile, dynamic resolution)
- * and Mods (the installed ROM hacks, the importer, the restart that applies them). Switching a mod on or off (or
+ * Sections: Gameplay (the wild battle switches), Display (frame rate, Docked / Handheld profile, dynamic resolution),
+ * Mods (the installed ROM hacks, the importer, the restart that applies them), a row that opens the touch controls'
+ * own menu, the GPU driver and Help. Switching a mod on or off (or
  * importing one) first asks, in the panel: a data hack plays its own save file (runtime/services/fs.c), and the change
  * applies at the next boot.
  *
  * Navigation: touch, or the d-pad / left stick (up and down pick a row, left and right switch it off and on or pick
- * a side), the game's A button to switch or run, its B button or Back to close.
+ * a side), the game's A button to switch or run, its B button or Back to close (from the touch controls' menu: back
+ * to the main one).
  */
 final class CeruleanSidebar {
     interface Host {
         int state();                       // runtime/cerulean.c CER_* bits
-        void set(int which, boolean on);   // 0 wild battles, 1 catching, 2 60 fps, 3 handheld, 4 dynamic resolution, 5 fps counter
+        void set(int which, boolean on);   // 0 wild battles, 1 catching, 2 60 fps, 3 handheld, 4 dynamic resolution, 5 fps counter, 6 Better Chaining
         void opened(boolean open);
         String resolution();               // the render resolution now ("1920 × 1080 (100%)")
         String mods();                     // the active mods, '|' between them
@@ -55,13 +57,14 @@ final class CeruleanSidebar {
         void pickDriver();                 // the file picker for a driver .zip; the result comes back to driverImportFinished
         void restartProcess();             // the game process ends and starts again (applies the GPU driver)
         void saveLog();                    // the log to Download/lgpe_logs (LogExporter); the result comes to logSaved
+        TouchControls touchControls();     // the on-screen controls (null: none in this activity)
     }
 
     // runtime/cerulean.c
     static final int CER_WILD = 1, CER_CATCH = 2, CER_AVAILABLE = 4, CER_BOOTED = 8, CER_CATCH_READY = 16,
                      CER_IN_BATTLE = 32, CER_XBOX = 64, CER_FPS60 = 128, CER_HANDHELD = 256, CER_DYNRES = 512,
                      CER_MODS_CHANGED = 1024, CER_FPS_FORCED = 2048, CER_MOD_SAVE = 4096,
-                     CER_SHOW_FPS = 8192;
+                     CER_SHOW_FPS = 8192, CER_CHAIN = 16384, CER_CHAIN_AVAILABLE = 32768;
 
     private static final int ACCENT = 0xFF2A9DF4;      // cerulean
     private static final int PANEL = 0xF20E1824;       // deep navy, nearly opaque
@@ -69,7 +72,7 @@ final class CeruleanSidebar {
     private static final int SEG_BG = 0xFF1A2836;
     private static final int TEXT = 0xFFF2F6FA, TEXT_DIM = 0xFF93A8BC, WARN = 0xFFF2C14E;
 
-    private static final int SWITCH = 0, CHOICE = 1, ACTION = 2;
+    private static final int SWITCH = 0, CHOICE = 1, ACTION = 2, STEPPER = 3;
 
     private final Activity activity;
     private final Host host;
@@ -98,6 +101,9 @@ final class CeruleanSidebar {
         boolean imported;  // just imported (the prompt says so)
     }
     private Pending pending;
+    private boolean catchPrompt;  // the restart prompt for the CATCH button is up
+    private boolean touchPage;    // the touch controls' menu is up in place of the sections
+    private String pressedKey;    // the row the confirm button went down on
     private final Runnable ticker = new Runnable() {  // the render resolution, live while open
         @Override public void run() {
             if (!open) return;
@@ -107,6 +113,7 @@ final class CeruleanSidebar {
     };
 
     private interface Flip { void apply(boolean on); }
+    private interface Step { String apply(int dir); }  // the value shown after the step
 
     private static final class Row {
         String key;
@@ -119,6 +126,8 @@ final class CeruleanSidebar {
         boolean enabled = true;
         Flip flip;                  // SWITCH / CHOICE: the new value
         Runnable run;               // ACTION
+        Step step;                  // STEPPER: one step down (-1) or up (1)
+        TextView value;             // STEPPER: the value between - and +
         boolean prompts;            // SWITCH: the flip opens the restart prompt (which redraws the sidebar itself)
     }
 
@@ -129,8 +138,11 @@ final class CeruleanSidebar {
 
     boolean isOpen() { return open; }
 
+    /** Back: opens the sidebar, leaves the touch controls' menu, or closes. */
     void toggle() {
-        if (open) close(); else show();
+        if (!open) show();
+        else if (touchPage && pending == null && !catchPrompt && !closing) showTouchPage(false);
+        else close();
     }
 
     void show() {
@@ -154,6 +166,8 @@ final class CeruleanSidebar {
     void close() {
         if (!open || closing) return;
         if (pending != null) { focusKey = "mod:" + pending.id; pending = null; }  // (unanswered: nothing changes)
+        if (catchPrompt) { catchPrompt = false; focusKey = "catch"; }
+        if (touchPage) { touchPage = false; focusKey = "touch"; }  // (it opens on the main menu next time)
         closing = true;
         panel.removeCallbacks(ticker);
         scrim.animate().alpha(0f).setDuration(160).start();
@@ -183,13 +197,21 @@ final class CeruleanSidebar {
         if (k == confirm || k == KeyEvent.KEYCODE_DPAD_CENTER || k == KeyEvent.KEYCODE_ENTER) {
             // (an action runs on the release: a restart or the file picker shouldn't leave the button down)
             Row r = focused();
-            if (r != null && r.kind == ACTION) { if (up) activate(r); }
+            // (and only for a press that began on it: the press that switched something on and brought up a restart
+            // prompt must not answer the prompt as it's released)
+            if (down && e.getRepeatCount() == 0) pressedKey = r != null ? r.key : null;
+            if (r != null && r.kind == ACTION) { if (up && r.key.equals(pressedKey)) activate(r); }
             else if (down && e.getRepeatCount() == 0) activate(r);
             return true;
         }
         // (closed on the release: the button is up again before the game sees the controls)
         if (k == cancel || k == KeyEvent.KEYCODE_ESCAPE) {
-            if (up) { if (pending != null) answer(false, false); else close(); }
+            if (up) {
+                if (pending != null) answer(false, false);
+                else if (catchPrompt) answerCatch(false);
+                else if (touchPage) showTouchPage(false);
+                else close();
+            }
             return true;
         }
         return false;
@@ -307,6 +329,72 @@ final class CeruleanSidebar {
         actionRow("confirm:cancel", "Cancel", p.on ? "The mod stays off." : "The mod stays on.", () -> answer(false, false));
     }
 
+    /** Traditional Catching is on, but this boot has no CATCH button: it is made when the game starts. */
+    private static boolean catchNeedsRestart(int s) {
+        int on = CER_BOOTED | CER_AVAILABLE | CER_WILD | CER_CATCH;
+        return (s & on) == on && (s & CER_CATCH_READY) == 0;
+    }
+
+    /** Switches wild battles (0) or Traditional Catching (1), and asks for the restart that CATCH may need. */
+    private void setGameplay(int which, boolean on) {
+        host.set(which, on);
+        if (on && catchNeedsRestart(host.state())) {
+            catchPrompt = true;
+            focusKey = "confirm:restart";
+        }
+    }
+
+    private void answerCatch(boolean now) {
+        catchPrompt = false;
+        focusKey = "catch";
+        if (!now) { refresh(); return; }
+        close();
+        panel.postDelayed(host::restart, 200);
+    }
+
+    private void buildCatchPrompt() {
+        section("RESTART THE GAME", false);
+        note("Traditional Catching Mode is on. Restart the game to get the CATCH option in battle.", TEXT);
+        note("Restarting loses unsaved progress: save first.", WARN);
+        actionRow("confirm:restart", "Restart now", "The game starts again now.", () -> answerCatch(true));
+        actionRow("confirm:later", "Restart later", "CATCH appears the next time the game starts.",
+                  () -> answerCatch(false));
+    }
+
+    // ------------------------------------------------------------------ the touch controls' menu (TouchControls)
+
+    private void showTouchPage(boolean show) {
+        touchPage = show;
+        focusKey = show ? "osc" : "touch";
+        scroll.scrollTo(0, 0);  // (the focused row is then scrolled into view)
+        refresh();
+    }
+
+    private void buildTouchPage(TouchControls tc) {
+        section("TOUCH CONTROLS", false);
+        boolean on = tc.enabled();
+        String d = "Stick, A B X Y, + and −. Hidden while a controller is in use; a touch on the screen brings them back.";
+        if (tc.builtIn()) d += "\nOff by default here: this device has its own controller.";
+        switchRow("osc", "On-screen controls", d, on, tc::setEnabled);
+        Row r = switchRow("osc-dpad", "D-pad", "Adds a d-pad beside the stick.", tc.dpad(), tc::setDpad);
+        r.enabled = on;
+        r = switchRow("osc-fade", "Fade when idle",
+                      "Fades to nearly invisible after a few seconds without a touch. They still work faded.",
+                      tc.fade(), tc::setFade);
+        r.enabled = on;
+        r = stepperRow("osc-size", "Size", tc.sizePercent() + "%", tc::stepSize);
+        r.enabled = on;
+        r = stepperRow("osc-opacity", "Opacity", tc.opacityPercent() + "%", tc::stepOpacity);
+        r.enabled = on;
+        r = actionRow("osc-edit", "Edit layout…", "Drag each control where you want it.",
+                      () -> { close(); tc.startEditing(); });
+        r.enabled = on;
+        r = actionRow("osc-reset", "Reset layout", "Default places, size and opacity.",
+                      () -> { tc.resetLayout(); refresh(); });
+        r.enabled = on;
+        actionRow("touch-back", "Back", "To the main menu.", () -> showTouchPage(false));
+    }
+
     // ------------------------------------------------------------------ state
 
     private List<String> activeMods() {
@@ -330,12 +418,22 @@ final class CeruleanSidebar {
         boolean wild = (state & CER_WILD) != 0, catching = (state & CER_CATCH) != 0;
         boolean usable = !booted || available;
 
-        int scrollY = pending != null ? 0 : scroll.getScrollY();
+        int scrollY = pending != null || catchPrompt ? 0 : scroll.getScrollY();
         content.removeAllViews();
         rows.clear();
         dynRow = null;
         if (pending != null) {
             buildPrompt();
+            finishRefresh(scrollY);
+            return;
+        }
+        if (catchPrompt) {
+            buildCatchPrompt();
+            finishRefresh(scrollY);
+            return;
+        }
+        if (touchPage) {
+            buildTouchPage(host.touchControls());
             finishRefresh(scrollY);
             return;
         }
@@ -346,13 +444,24 @@ final class CeruleanSidebar {
         if (!usable) wd = "Not available for this version of the game.";
         else if (wild && booted && (state & CER_CATCH_READY) == 0) wd += "\nThe CATCH button appears after the game restarts.";
         else if (!booted) wd += "\nApplies when the game starts.";
-        Row w = switchRow("wild", "Traditional Wild Battle Mode", wd, wild, on -> host.set(0, on));
+        Row w = switchRow("wild", "Traditional Wild Battle Mode", wd, wild, on -> setGameplay(0, on));
         w.enabled = usable;
         Row c = switchRow("catch", "Traditional Catching Mode",
                           !usable ? "Not available for this version of the game."
                           : wild ? "Pick a Poké Ball or a berry from the battle menu. No aiming."
-                          : "Turn on Traditional Wild Battle Mode first.", catching, on -> host.set(1, on));
+                          : "Turn on Traditional Wild Battle Mode first.", catching, on -> setGameplay(1, on));
         c.enabled = usable && wild;
+        if (catchNeedsRestart(state))
+            actionRow("catch-restart", "Restart game for CATCH",
+                      "Save first: unsaved progress is lost.", () -> { close(); panel.postDelayed(host::restart, 200); })
+                    .title.setTextColor(WARN);
+        boolean chainUsable = !booted || (state & CER_CHAIN_AVAILABLE) != 0;
+        Row ch = switchRow("chain", "Better Chaining",
+                           !chainUsable ? "Not available for this version of the game."
+                           : "A catch combo's shiny bonus lasts for every appearance of the chained Pokémon until the "
+                             + "combo breaks. Re-enter an area for new ones.",
+                           (state & CER_CHAIN) != 0, on -> host.set(6, on));
+        ch.enabled = chainUsable;
 
         // ---- Display
         section("DISPLAY", true);
@@ -407,6 +516,15 @@ final class CeruleanSidebar {
             r.title.setTextColor(WARN);
         }
 
+        // ---- On-screen controls (their own menu: buildTouchPage)
+        TouchControls tc = host.touchControls();
+        if (tc != null) {
+            section("TOUCH CONTROLS", true);
+            actionRow("touch", "On-screen controls…",
+                      (tc.enabled() ? "On" : "Off") + ". D-pad, fading, size, opacity and layout.",
+                      () -> showTouchPage(true));
+        }
+
         // ---- GPU driver (runtime/nvn/vulkan/gpu_driver.c): chosen when the game process starts
         section("GPU DRIVER", true);
         String act = host.gpuDriverActive();
@@ -451,6 +569,11 @@ final class CeruleanSidebar {
                                host.saveLog();
                                refresh();
                            });
+        switchRow("updates", "Check for updates",
+                  "Asks GitHub for a newer Cerulean when the start screen opens, at most once a day.",
+                  Updater.enabled(activity), on -> { Updater.setEnabled(activity, on); focusKey = "updates"; refresh(); });
+        actionRow("licenses", "Licenses", "Cerulean's license and the third-party software in it.",
+                  () -> Licenses.show(activity));
         finishRefresh(scrollY);
     }
 
@@ -459,9 +582,9 @@ final class CeruleanSidebar {
             r.view.setAlpha(r.enabled ? 1f : 0.38f);
             if (r.toggle != null) r.toggle.setEnabled(r.enabled);
         }
-        footer.setText(pending != null ? "\u2191\u2193 select   A choose   B cancel" :
+        footer.setText(pending != null || catchPrompt ? "\u2191\u2193 select   A choose   B cancel" :
                        ((state & CER_IN_BATTLE) != 0 ? "Gameplay changes apply from the next battle.\n" : "")
-                       + "↑↓ select   ←→ / A switch   B / Back close");
+                       + "↑↓ select   ←→ / A switch   B / Back " + (touchPage ? "main menu" : "close"));
         focus = 0;
         for (int i = 0; i < rows.size(); i++) if (rows.get(i).key.equals(focusKey)) focus = i;
         if (!rows.get(focus).enabled) move(1);
@@ -474,6 +597,7 @@ final class CeruleanSidebar {
     private void activate(Row r) {
         if (r == null || !r.enabled) return;
         if (r.kind == ACTION) { r.run.run(); return; }
+        if (r.kind == STEPPER) return;  // (its - and + take the touches; left / right step it)
         r.flip.apply(!r.on);
         if (!r.prompts) refresh();
     }
@@ -481,6 +605,7 @@ final class CeruleanSidebar {
     private void setFocused(boolean on) {
         Row r = focused();
         if (r == null || !r.enabled || r.kind == ACTION) return;
+        if (r.kind == STEPPER) { r.value.setText(r.step.apply(on ? 1 : -1)); return; }
         if (r.on != on) activate(r);
     }
 
@@ -685,6 +810,40 @@ final class CeruleanSidebar {
         LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         glp.topMargin = dp(10);
         texts.addView(seg, glp);
+        return row;
+    }
+
+    /** A value with - and + beside it (touch), or left / right while focused. */
+    private Row stepperRow(String key, String title, String value, Step step) {
+        Row row = baseRow(key, STEPPER, title, "");
+        row.step = step;
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        GradientDrawable sbg = new GradientDrawable();
+        sbg.setColor(SEG_BG);
+        sbg.setCornerRadius(dp(12));
+        box.setBackground(sbg);
+        String[] signs = {"−", "+"};
+        for (int i = 0; i < 3; i++) {
+            TextView t = text(i == 1 ? value : signs[i / 2], i == 1 ? 15 : 20, i == 1 ? TEXT : ACCENT, true);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(dp(i == 1 ? 6 : 14), dp(4), dp(i == 1 ? 6 : 14), dp(4));
+            if (i == 1) { t.setMinWidth(dp(52)); row.value = t; }
+            else {
+                int dir = i == 0 ? -1 : 1;
+                t.setOnClickListener(v -> {
+                    focus = rows.indexOf(row);
+                    focusKey = row.key;
+                    paintFocus();  // (no rebuild: the list stays where it is under the finger)
+                    if (row.enabled) row.value.setText(row.step.apply(dir));
+                });
+            }
+            box.addView(t);
+        }
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.leftMargin = dp(12);
+        row.view.addView(box, blp);
         return row;
     }
 

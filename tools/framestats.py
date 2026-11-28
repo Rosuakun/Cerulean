@@ -19,7 +19,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ADB = Path(os.environ.get('LGPE_ADB', r'S:\Engage-Port\platform-tools\adb.exe'))
+sys.path.insert(0, str(ROOT / 'tools'))
+from dev import tool  # noqa: E402
+
+ADB = tool('adb')
 PACKAGE = 'dev.lgpe.port'
 
 

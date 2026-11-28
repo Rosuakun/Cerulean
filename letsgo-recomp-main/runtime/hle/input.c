@@ -36,6 +36,27 @@ _Static_assert(BTN_DOWN == BIND_DOWN && BTN_ZL == BIND_ZL, "bindings follow the 
 
 static _Atomic uint64_t key_buttons, pad_buttons, mouse_buttons;
 static _Atomic int32_t key_lx, key_ly, key_rx, key_ry, pad_lx, pad_ly, pad_rx, pad_ry;
+
+// On-screen controls (Android: android/app/src/main/java/dev/lgpe/port/TouchControls.java draws them and tracks the
+// fingers; their fingers never reach SDL). One word, so buttons and stick change together: bits 0-15 Switch buttons
+// (BTN_*), 16-31 left stick x, 32-47 left stick y (int16, y up).
+static _Atomic uint64_t osc_state;
+static uint64_t osc_buttons(uint64_t s) { return s & 0xffff; }
+static int32_t osc_lx(uint64_t s) { return (int16_t)(s >> 16); }
+static int32_t osc_ly(uint64_t s) { return (int16_t)(s >> 32); }
+#ifdef __ANDROID__
+#include <jni.h>
+// Only the buttons the controls have (A B X Y, Plus Minus, the d-pad): no stick clicks, shoulders or triggers.
+#define OSC_BUTTON_MASK ((1u << BTN_A) | (1u << BTN_B) | (1u << BTN_X) | (1u << BTN_Y) | (1u << BTN_PLUS) | \
+                         (1u << BTN_MINUS) | (1u << BTN_LEFT) | (1u << BTN_UP) | (1u << BTN_RIGHT) | (1u << BTN_DOWN))
+JNIEXPORT void JNICALL Java_dev_lgpe_port_TouchControls_nativeSetState(JNIEnv *env, jclass cls, jint buttons, jint lx, jint ly) {
+    (void)env, (void)cls;
+    lx = lx > 32767 ? 32767 : lx < -32767 ? -32767 : lx;
+    ly = ly > 32767 ? 32767 : ly < -32767 ? -32767 : ly;
+    osc_state = ((uint64_t)((uint32_t)buttons & OSC_BUTTON_MASK)) | (uint64_t)(uint16_t)(int16_t)lx << 16 |
+                (uint64_t)(uint16_t)(int16_t)ly << 32;
+}
+#endif
 static uint8_t keys_down[SDL_SCANCODE_COUNT];
 static SDL_Gamepad *pad;
 static _Atomic int64_t sampling;
@@ -482,7 +503,8 @@ bool input_user_blocked(const SDL_Event *e) {
 static _Atomic int pad_family;
 static void note_family(void) {
 #ifdef __ANDROID__
-    // The RP6 and the Odin 3 report Android's letter keycodes through SDL's positional button slots.
+    // The RP6 and the Odin 3 report Android's letter keycodes through SDL's positional button slots. (TouchControls.java
+    // BUILT_IN_NAMES lists the same two: built-in controllers, so the on-screen controls default to off there.)
     const char *pn = pad ? SDL_GetGamepadName(pad) : NULL;
     if (pn && (!strcmp(pn, "Retroid Pocket Controller") || !strcmp(pn, "Odin Controller")))
         bind_set_layout(BIND_LAYOUT_XBOX);
@@ -921,7 +943,9 @@ void input_frame(uint64_t frame) {
 extern bool menu_input_captured(void);  // runtime/ui/menu.mm: overlay menu or name entry up (it has the keys / pad)
 
 // Buttons held right now (keyboard, gamepad, test script), independent of whether the game polls (movies).
-uint64_t input_buttons_now(void) { return (menu_input_captured() ? 0 : key_buttons | pad_buttons | mouse_buttons | touch_buttons()) | script_buttons; }
+uint64_t input_buttons_now(void) {
+    return (menu_input_captured() ? 0 : key_buttons | pad_buttons | mouse_buttons | touch_buttons() | osc_buttons(osc_state)) | script_buttons;
+}
 
 static int32_t clamp_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
 
@@ -948,7 +972,8 @@ static void fill_state(Cpu *c) {
     }
     bool menu = menu_input_captured();  // the overlay menu / name entry has the controls (typing there isn't for the game)
     const uint64_t zr = 1ull << BTN_ZR;  // (the controller's ZR is its finger on the touch screen: pad_finger)
-    uint64_t b = menu ? script_buttons & ~zr : key_buttons | ((pad_buttons | script_buttons) & ~zr) | mouse_buttons | touch_buttons();
+    const uint64_t osc = osc_state;  // (one read: buttons and stick from the same moment)
+    uint64_t b = menu ? script_buttons & ~zr : key_buttons | ((pad_buttons | script_buttons) & ~zr) | mouse_buttons | touch_buttons() | osc_buttons(osc);
     {   // injected Plus: held for ~10 presented frames (the game polls several times per frame)
         extern uint64_t renderer_game_frame(void);
         static uint64_t until;
@@ -957,12 +982,13 @@ static void fill_state(Cpu *c) {
         for (int i = 0; i < 4; i++)
             if (g_press_a[i] && renderer_game_frame() >= g_press_a[i] && renderer_game_frame() < g_press_a[i] + 4) b |= 1ull << BTN_A;
     }
-    int32_t lx = clamp_axis((menu ? 0 : key_lx + pad_lx) + script_lx), ly = clamp_axis((menu ? 0 : key_ly + pad_ly) + script_ly);
+    int32_t lx = clamp_axis((menu ? 0 : key_lx + pad_lx + osc_lx(osc)) + script_lx);
+    int32_t ly = clamp_axis((menu ? 0 : key_ly + pad_ly + osc_ly(osc)) + script_ly);
     int32_t rx = clamp_axis((menu ? 0 : key_rx + pad_rx) + script_rx), ry = clamp_axis((menu ? 0 : key_ry + pad_ry) + script_ry);
     // d-pad / arrow keys walk (setting) while the stick is at rest. "At rest" has a dead zone: a controller's stick
     // never reads exactly 0 (a DualSense rests at a few hundred), which used to turn the d-pad off altogether.
     if (!menu && g_settings.dpad_move && (int64_t)lx * lx + (int64_t)ly * ly < 8000ll * 8000) {
-        uint64_t d = key_buttons | pad_buttons | script_buttons;
+        uint64_t d = key_buttons | pad_buttons | script_buttons | osc_buttons(osc);
         int dx = (int)((d >> BTN_RIGHT) & 1) - (int)((d >> BTN_LEFT) & 1);
         int dy = (int)((d >> BTN_UP) & 1) - (int)((d >> BTN_DOWN) & 1);
         int32_t m = dx && dy ? 23170 : 32767;  // diagonals: same speed (32767 / sqrt 2)

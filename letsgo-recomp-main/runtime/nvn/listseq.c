@@ -27,8 +27,10 @@
 #define LS_OBJS (1u << 12)
 #define LS_TARGETS 256
 #define LS_DUMPS 48       // differing pairs written to listseq.txt
-#define PIKA_FN GUEST_ADDRESS(0x7000623750ull)
-#define PIKA_SLOT GUEST_ADDRESS(0x70015fb430ull)  // -> int: the frame slot the per-slot lists are indexed by
+#define SCAN_FN GUEST_ADDRESS(0x70006237b0ull)  // (Eevee 1.0.0; Pikachu 0x7000623750: compared through rt_addr)
+#define FRAME_SLOT GUEST_ADDRESS(0x70015fb430ull)  // -> int: the frame slot the per-slot lists are indexed by (both builds)
+uint64_t rt_addr(uint64_t eevee);  // runtime/fnhook.c
+static bool is_scan_fn(uint64_t fn) { return fn && fn == rt_addr(SCAN_FN); }
 
 volatile int g_listseq;
 typedef struct { const char *name; int16_t layer, item; uint32_t n; uint64_t id, v[4]; } LsEnt;  // id: the item ([x26]); v: handles / values
@@ -157,7 +159,7 @@ static void dump_diff(FILE *f, const char *what, const LsSeq *p, const LsSeq *q,
 void listseq_begin(uint64_t fn, Cpu *c) {
     if (t_depth++) return;  // (outer call only)
     t_fn = fn, t_obj = c->x[0], t_seq.n = 0, t_full = 0, t_mem = 0;
-    t_slot = fn == PIKA_FN ? rd32(rd64(PIKA_SLOT)) : 0;
+    t_slot = is_scan_fn(fn) ? rd32(rd64(FRAME_SLOT)) : 0;
 }
 
 // Every NVN entry while g_listseq (nvn.h): noted when this thread is inside a hooked call.
@@ -167,7 +169,7 @@ void listseq_note(const char *name, Cpu *c) {
     if (t_seq.n >= LS_MAXSEQ) { t_full = 1; return; }
     LsEnt e = {name, (int16_t)c->x[24], -1, 0, 0, {0}};
     uint64_t begin = rd64(t_obj + 0x188), it = c->x[26];
-    if (t_fn == PIKA_FN && it >= begin && it < begin + 8 * 4096 && !((it - begin) & 7)) e.item = (int16_t)((it - begin) / 8), e.id = rd64(it);
+    if (is_scan_fn(t_fn) && it >= begin && it < begin + 8 * 4096 && !((it - begin) & 7)) e.item = (int16_t)((it - begin) / 8), e.id = rd64(it);
     if (!strcmp(name, "nvnCommandBufferCallCommands")) {
         e.n = (uint32_t)c->x[1];
         for (uint32_t i = 0; i < e.n && i < 4; i++) e.v[i] = rd64(c->x[2] + 8 * i);
@@ -185,7 +187,7 @@ void listseq_end(Cpu *c) {
     if (--t_depth) return;
     uint64_t obj = t_obj, fn = t_fn;
     uint64_t b = rd64(obj + 0x188), e = rd64(obj + 0x190);
-    uint64_t items = fn == PIKA_FN && e >= b && e - b < 8 * 65536 ? (e - b) / 8 : 0;  // (the vector is f_623750's)
+    uint64_t items = is_scan_fn(fn) && e >= b && e - b < 8 * 65536 ? (e - b) / 8 : 0;  // (the vector is f_623750's)
     pthread_mutex_lock(&lock);
     if (!objs) goto out;
     LsObj *o = NULL;
@@ -205,8 +207,8 @@ void listseq_end(Cpu *c) {
     if (items < o->items_min) o->items_min = items;
     if (items > o->items_max) o->items_max = items;
     bool vec_now_same = false;
-    if (fn != PIKA_FN) win_other_calls++;
-    if (fn == PIKA_FN) {
+    if (!is_scan_fn(fn)) win_other_calls++;
+    if (is_scan_fn(fn)) {
         win_calls++, win_nvn += t_seq.n, win_mem += t_mem;
         for (uint32_t i = 0; i < t_seq.n; i++)
             if (is_call(&t_seq.e[i])) win_listcalls++, layer_calls[(uint16_t)t_seq.e[i].layer < 16 ? t_seq.e[i].layer : 16]++;
@@ -252,9 +254,9 @@ void listseq_end(Cpu *c) {
         int ks = !ss->e ? K_NONE : t_full ? K_OTHER : classify(ss, &t_seq, true);  // (ss->e NULL: no earlier call in this slot)
         int kp = o->calls <= 1 ? K_NONE : t_full ? K_OTHER : classify(&o->prev_seq, &t_seq, false);
         o->slot_kind[ks]++, o->prev_kind[kp]++;
-        if (fn == PIKA_FN && ks != K_NONE) win_slot_cmp++, win_slot_same += ks == K_SAME;
-        if (fn == PIKA_FN && kp != K_NONE) win_prev_cmp++, win_prev_same += kp == K_SAME;
-        if (dumpf && fn == PIKA_FN && ndumps < LS_DUMPS && ((ks != K_SAME && ks != K_NONE) || (kp != K_SAME && kp != K_NONE))) {
+        if (is_scan_fn(fn) && ks != K_NONE) win_slot_cmp++, win_slot_same += ks == K_SAME;
+        if (is_scan_fn(fn) && kp != K_NONE) win_prev_cmp++, win_prev_same += kp == K_SAME;
+        if (dumpf && is_scan_fn(fn) && ndumps < LS_DUMPS && ((ks != K_SAME && ks != K_NONE) || (kp != K_SAME && kp != K_NONE))) {
             ndumps++;
             fprintf(dumpf, "## frame %llu fn %llx obj %llx slot %llu items %llu: vs same slot: %s, vs previous call: %s; item vector (pointers, in order) %s\n",
                     (unsigned long long)frame, (unsigned long long)fn, (unsigned long long)obj, (unsigned long long)t_slot,

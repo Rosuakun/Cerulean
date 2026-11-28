@@ -2,9 +2,11 @@
     <uses-feature android:glEsVersion="0x00030000" android:required="false" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00403000"
                   android:required="true" />
-    <!-- local wireless play over Wi-Fi (runtime/services/sockets.c, ldn.c) -->
+    <!-- local wireless play over Wi-Fi (runtime/services/sockets.c, ldn.c), and the update check (Updater) -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- installing a newer release over this one, after the user agrees (Updater) -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- the on-device game setup (SetupService): a foreground service that keeps the CPU awake while it compiles,
          with its progress in a notification -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

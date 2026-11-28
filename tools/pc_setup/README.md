@@ -21,8 +21,9 @@ the tested build), on a Windows PC:
   - **hactool**: https://github.com/SciresM/hactool. The tool looks on PATH, next to this script and in the current
     folder. Otherwise, pass `--hactool <path>`.
   - **Your console's `prod.keys`**: by default `%USERPROFILE%\.switch\prod.keys`. Otherwise, pass `--keys <file or folder>`.
-  - **An .nsp also needs its title key**, in your console's `title.keys`. hactool reads it only from
-    `%USERPROFILE%\.switch\`, or from next to `prod.keys` when that folder is named `.switch` or `switch`.
+  - **An .nsp also needs its title key.** Most .nsp dumps carry it in their own ticket (`.tik`), and the tool uses
+    that. Otherwise it must be in your console's `title.keys`, which hactool reads only from `%USERPROFILE%\.switch\`,
+    or from next to `prod.keys` when that folder is named `.switch` or `switch`.
 - **About 20 GB free** next to the output folder while it runs. After it finishes, the package takes about 5 GB.
 - **For `--push` only**: adb (Android SDK Platform-Tools) and USB debugging on the device.
 

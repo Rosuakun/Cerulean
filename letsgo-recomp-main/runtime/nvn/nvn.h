@@ -174,7 +174,8 @@ enum {
 // renderer backend (runtime/nvn/metal.m)
 void backend_init(void);
 void backend_execute(uint64_t handle);            // run a recorded command list
-void backend_present(NvnTexture *tex);            // show a texture in the window
+// show a texture in the window; crop: the game's window crop (x, y, w, h in texels, nvnWindowSetCrop; w or h 0: all of it)
+void backend_present(NvnTexture *tex, const int crop[4]);
 void backend_texture_destroyed(NvnTexture *tex);
 void backend_pool_written(uint64_t addr, uint64_t size);
 // render thread (vulkan/renderthread.c): with LARECOMP_RENDER_THREAD off these run the backend call on the spot
@@ -187,7 +188,7 @@ void nvn_list_begin(uint64_t list);
 void nvn_list_fence(uint64_t list, uint64_t sync);
 void nvn_list_call(uint64_t list, const uint64_t *called, int n);
 void nvn_list_submitted(uint64_t list, uint64_t ticket);
-void rt_present(NvnTexture *tex);
+void rt_present(NvnTexture *tex, const int crop[4]);
 void rt_call(void (*fn)(void *), void *arg);
 void rt_drain(void);
 uint64_t rt_fence_ticket(void);

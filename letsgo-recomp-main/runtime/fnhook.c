@@ -30,7 +30,7 @@ static __thread uint64_t bypass;  // rt_call_original: the next entry of this fu
 // running build (rt_fnhook_set_build, before each boot; an unknown build gets none). Hooks at addresses the user gave
 // (LARECOMP_HOOK_DUMP) are taken as they are.
 static const uint64_t k_pikachu_100[][2] = {
-    {GUEST_ADDRESS(0x700011ece0), GUEST_ADDRESS(0x700011ecb0)}, {GUEST_ADDRESS(0x700011ee50), GUEST_ADDRESS(0x700011ee20)}, {GUEST_ADDRESS(0x700017f0a0), GUEST_ADDRESS(0x700017f070)},
+    {GUEST_ADDRESS(0x700011ece0), GUEST_ADDRESS(0x700011ecb0)}, {GUEST_ADDRESS(0x700011ee50), GUEST_ADDRESS(0x700011ee20)}, {GUEST_ADDRESS(0x7000134af0), GUEST_ADDRESS(0x7000134ac0)}, {GUEST_ADDRESS(0x700017f0a0), GUEST_ADDRESS(0x700017f070)},
     {GUEST_ADDRESS(0x70002185d0), GUEST_ADDRESS(0x70002185a0)}, {GUEST_ADDRESS(0x70002186a0), GUEST_ADDRESS(0x7000218670)}, {GUEST_ADDRESS(0x7000289ac0), GUEST_ADDRESS(0x7000289a90)},
     {GUEST_ADDRESS(0x7000289b40), GUEST_ADDRESS(0x7000289b10)}, {GUEST_ADDRESS(0x7000289f60), GUEST_ADDRESS(0x7000289f30)}, {GUEST_ADDRESS(0x7000289fd0), GUEST_ADDRESS(0x7000289fa0)},
     {GUEST_ADDRESS(0x700028bb60), GUEST_ADDRESS(0x700028bb30)}, {GUEST_ADDRESS(0x700028ef70), GUEST_ADDRESS(0x700028ef40)}, {GUEST_ADDRESS(0x70002bad00), GUEST_ADDRESS(0x70002bacd0)},
@@ -42,6 +42,9 @@ static const uint64_t k_pikachu_100[][2] = {
     {GUEST_ADDRESS(0x700021b720), GUEST_ADDRESS(0x700021b6f0)}, {GUEST_ADDRESS(0x700020b810), GUEST_ADDRESS(0x700020b7e0)},  // (fps60.c: the walking at 60 / 120 fps)
     {GUEST_ADDRESS(0x70000395f0), GUEST_ADDRESS(0x70000395f0)}, {GUEST_ADDRESS(0x7000039600), GUEST_ADDRESS(0x7000039600)}, {GUEST_ADDRESS(0x700004eb50), GUEST_ADDRESS(0x700004eb50)},  // (same place)
     {GUEST_ADDRESS(0x7000180a20), GUEST_ADDRESS(0x70001809f0)}, {GUEST_ADDRESS(0x7000180a70), GUEST_ADDRESS(0x7000180a40)},  // (cutscene.c: the natives EvCameraStart / End)
+    {GUEST_ADDRESS(0x70001a8d40), GUEST_ADDRESS(0x70001a8d10)}, {GUEST_ADDRESS(0x70001a86e0), GUEST_ADDRESS(0x70001a86b0)}, {GUEST_ADDRESS(0x70001a8c00), GUEST_ADDRESS(0x70001a8bd0)},
+    {GUEST_ADDRESS(0x700019dc20), GUEST_ADDRESS(0x700019dbf0)}, {GUEST_ADDRESS(0x700019dc60), GUEST_ADDRESS(0x700019dc30)},  // (dpad_context.c: the natives YesNoWin_, ListMenuStart_Seq, ScrollListStart_, Execute{Buy,Sell}ShopEvent_; from both images' native tables)
+    {GUEST_ADDRESS(0x7000191700), GUEST_ADDRESS(0x70001916d0)},  // (wildbattle.c: is a field object the player)
     // (wildbattle.c: catching during the battle)
     {GUEST_ADDRESS(0x700028be80), GUEST_ADDRESS(0x700028be50)}, {GUEST_ADDRESS(0x70001afc00), GUEST_ADDRESS(0x70001afbd0)}, {GUEST_ADDRESS(0x700031a0e0), GUEST_ADDRESS(0x700031a0b0)}, {GUEST_ADDRESS(0x7000368330), GUEST_ADDRESS(0x70003682d0)},
     {GUEST_ADDRESS(0x70006786b0), GUEST_ADDRESS(0x7000678650)}, {GUEST_ADDRESS(0x700071dfd0), GUEST_ADDRESS(0x700071df70)}, {GUEST_ADDRESS(0x70007dcb00), GUEST_ADDRESS(0x70007dcb30)}, {GUEST_ADDRESS(0x7000919970), GUEST_ADDRESS(0x70009199a0)},
@@ -50,6 +53,27 @@ static const uint64_t k_pikachu_100[][2] = {
     {GUEST_ADDRESS(0x7000ab4a30), GUEST_ADDRESS(0x7000ab4a40)}, {GUEST_ADDRESS(0x7000ab4a50), GUEST_ADDRESS(0x7000ab4a60)}, {GUEST_ADDRESS(0x700028c770), GUEST_ADDRESS(0x700028c740)}, {GUEST_ADDRESS(0x70009d8ae0), GUEST_ADDRESS(0x70009d8af0)},
     {GUEST_ADDRESS(0x70007de080), GUEST_ADDRESS(0x70007de0b0)}, {GUEST_ADDRESS(0x7000a5c350), GUEST_ADDRESS(0x7000a5c360)}, {GUEST_ADDRESS(0x7000aaf230), GUEST_ADDRESS(0x7000aaf240)}, {GUEST_ADDRESS(0x7000319bc0), GUEST_ADDRESS(0x7000319b90)}, {GUEST_ADDRESS(0x70007de440), GUEST_ADDRESS(0x70007de470)}, {GUEST_ADDRESS(0x70009f7300), GUEST_ADDRESS(0x70009f7310)},
     {GUEST_ADDRESS(0x7000a7e090), GUEST_ADDRESS(0x7000a7e0a0)}, {GUEST_ADDRESS(0x7000a99b40), GUEST_ADDRESS(0x7000a99b50)}, {GUEST_ADDRESS(0x7000a9c700), GUEST_ADDRESS(0x7000a9c710)}, {GUEST_ADDRESS(0x700016d060), GUEST_ADDRESS(0x700016d030)}, {GUEST_ADDRESS(0x700017f280), GUEST_ADDRESS(0x700017f250)},
+    // The hooks first written for Pikachu 1.0.0 (2026-11-27: Eevee 1.0.0 dumped). Every pair's whole function is the
+    // same instruction for instruction with only PC-relative fields (b / bl / adr / adrp / literal loads and adrp's low
+    // 12 bits) differing, struct offsets included; the two return addresses follow a bl to the mapped callee. The data
+    // segment is laid out alike in both builds (vtables, globals and GOT slots at the same addresses): not translated.
+    // (wildbattle.c: map change, throw sequences, capture skip, catch Bag, the engine's ball, nickname)
+    {GUEST_ADDRESS(0x700028fb70), GUEST_ADDRESS(0x700028fb40)}, {GUEST_ADDRESS(0x7000a81370), GUEST_ADDRESS(0x7000a81380)}, {GUEST_ADDRESS(0x7000a81e90), GUEST_ADDRESS(0x7000a81ea0)}, {GUEST_ADDRESS(0x7000a81690), GUEST_ADDRESS(0x7000a816a0)},
+    {GUEST_ADDRESS(0x7000a8a360), GUEST_ADDRESS(0x7000a8a370)}, {GUEST_ADDRESS(0x7000aa2210), GUEST_ADDRESS(0x7000aa2220)}, {GUEST_ADDRESS(0x70007e5b10), GUEST_ADDRESS(0x70007e5b40)}, {GUEST_ADDRESS(0x70007ebdc0), GUEST_ADDRESS(0x70007ebdf0)},
+    {GUEST_ADDRESS(0x70007d2290), GUEST_ADDRESS(0x70007d22c0)}, {GUEST_ADDRESS(0x70007d20b0), GUEST_ADDRESS(0x70007d20e0)}, {GUEST_ADDRESS(0x70007d21a0), GUEST_ADDRESS(0x70007d21d0)}, {GUEST_ADDRESS(0x70007d2380), GUEST_ADDRESS(0x70007d23b0)},
+    {GUEST_ADDRESS(0x70007d26d0), GUEST_ADDRESS(0x70007d2700)}, {GUEST_ADDRESS(0x70007d24f0), GUEST_ADDRESS(0x70007d2520)}, {GUEST_ADDRESS(0x70007d25e0), GUEST_ADDRESS(0x70007d2610)}, {GUEST_ADDRESS(0x70007d2800), GUEST_ADDRESS(0x70007d2830)},
+    {GUEST_ADDRESS(0x70007d2980), GUEST_ADDRESS(0x70007d29b0)}, {GUEST_ADDRESS(0x70007d2a70), GUEST_ADDRESS(0x70007d2aa0)}, {GUEST_ADDRESS(0x70007d2bb0), GUEST_ADDRESS(0x70007d2be0)}, {GUEST_ADDRESS(0x70007d2d00), GUEST_ADDRESS(0x70007d2d30)},
+    {GUEST_ADDRESS(0x70007d2df0), GUEST_ADDRESS(0x70007d2e20)}, {GUEST_ADDRESS(0x70008000e0), GUEST_ADDRESS(0x7000800110)}, {GUEST_ADDRESS(0x7000d2d860), GUEST_ADDRESS(0x7000d2d870)}, {GUEST_ADDRESS(0x700075ee90), GUEST_ADDRESS(0x700075ee30)},
+    {GUEST_ADDRESS(0x7000ac11e0), GUEST_ADDRESS(0x7000ac11f0)}, {GUEST_ADDRESS(0x700076bccc), GUEST_ADDRESS(0x700076bc6c)}, {GUEST_ADDRESS(0x700076bcf0), GUEST_ADDRESS(0x700076bc90)}, {GUEST_ADDRESS(0x7000a61ec0), GUEST_ADDRESS(0x7000a61ed0)},
+    {GUEST_ADDRESS(0x7000727e60), GUEST_ADDRESS(0x7000727e00)}, {GUEST_ADDRESS(0x7000a6f000), GUEST_ADDRESS(0x7000a6f010)}, {GUEST_ADDRESS(0x7000a6f050), GUEST_ADDRESS(0x7000a6f060)},
+    // (fps60.c: scenes at 60, the resource release; fadefx.c: the layout's animation; natscan.c; network.c: CheckFlag and
+    // the X menu's return address. The lock is Eevee 0xd2fb88 and the unlock 0xd2fb98, which is Pikachu's lock: both are
+    // only ever passed to rt_addr from the runtime, never a running address to rt_call_original)
+    {GUEST_ADDRESS(0x700013a200), GUEST_ADDRESS(0x700013a1d0)}, {GUEST_ADDRESS(0x7000039af0), GUEST_ADDRESS(0x7000039af0)}, {GUEST_ADDRESS(0x7000020c80), GUEST_ADDRESS(0x7000020c80)}, {GUEST_ADDRESS(0x70006460d0), GUEST_ADDRESS(0x7000646070)},
+    {GUEST_ADDRESS(0x700002ead0), GUEST_ADDRESS(0x700002ead0)}, {GUEST_ADDRESS(0x7000d2fb88), GUEST_ADDRESS(0x7000d2fb98)}, {GUEST_ADDRESS(0x7000d2fb98), GUEST_ADDRESS(0x7000d2fba8)}, {GUEST_ADDRESS(0x700002ed00), GUEST_ADDRESS(0x700002ed00)},
+    {GUEST_ADDRESS(0x700002ee60), GUEST_ADDRESS(0x700002ee60)}, {GUEST_ADDRESS(0x70005ed180), GUEST_ADDRESS(0x70005ed120)}, {GUEST_ADDRESS(0x7000663710), GUEST_ADDRESS(0x70006636b0)},
+    {GUEST_ADDRESS(0x7000624cc0), GUEST_ADDRESS(0x7000624c60)}, {GUEST_ADDRESS(0x70005e16b0), GUEST_ADDRESS(0x70005e1650)}, {GUEST_ADDRESS(0x70005e30f0), GUEST_ADDRESS(0x70005e3090)}, {GUEST_ADDRESS(0x7000644c90), GUEST_ADDRESS(0x7000644c30)},
+    {GUEST_ADDRESS(0x70005e3000), GUEST_ADDRESS(0x70005e2fa0)}, {GUEST_ADDRESS(0x70001c3fb0), GUEST_ADDRESS(0x70001c3f80)}, {GUEST_ADDRESS(0x700092b9f0), GUEST_ADDRESS(0x700092ba00)},
 };
 // Let's Go Eevee 1.0.2 (the update: the code moved by up to -0x130; the data, globals and GOT slots are where they
 // were). The four not unique by addrmap (two destructors, the factory, the frame constructor) by their neighbours' offset,
@@ -75,7 +99,10 @@ static const uint64_t k_eevee_102[][2] = {
     {GUEST_ADDRESS(0x7000ab4a50), GUEST_ADDRESS(0x7000ab4990)},
 };
 static int g_build = -1;  // GAME_BUILD_* (runtime/gamesetup.h); -1 before the first boot
-int rt_game_build(void) { return g_build; }  // (hooks written for one build only check it: hle/fps60.c)
+int rt_game_build(void) { return g_build; }
+// Eevee 1.0.0 or Pikachu 1.0.0: the builds every hook address is known for (Eevee 1.0.2's table has only the older
+// part). The features built on the later hooks (catching in the battle, scenes at 60, the red transition...) check it.
+bool rt_game_build_full(void) { return g_build == GAME_BUILD_EEVEE_100 || g_build == GAME_BUILD_PIKACHU_100; }
 
 // The running build's table (NULL: Eevee 1.0.0 itself, or a build without one)
 static const uint64_t (*build_table(size_t *n))[2] {
@@ -188,11 +215,20 @@ int rt_fnhook(Cpu *c, uint64_t addr) {
 
 // The game's function at addr (gamelib tables), run as if called: x0.. as set by the caller of the hook.
 // addr: the hooked function (as the hook received it) or an Eevee 1.0.0 address from the runtime's code (translated).
+// A pointer read from the game's memory (a vtable entry, a callback) is the running build's own address and goes to
+// rt_call_running instead: on Pikachu it can equal an Eevee key of the table (Pikachu's vtables point at its
+// f_7000a6f000, which is also the Eevee key for Pikachu's f_7000a6f010) and would be sent to another function.
+void rt_call_running(Cpu *c, uint64_t addr);
 void rt_call_original(Cpu *c, uint64_t addr) {
     size_t n;
     const uint64_t (*bt)[2] = build_table(&n);
     for (size_t i = 0; i < n; i++)
         if (bt[i][0] == addr) { addr = bt[i][1]; break; }
+    rt_call_running(c, addr);
+}
+
+// The running build's function at addr, untranslated (otherwise as rt_call_original: its own hook is passed over).
+void rt_call_running(Cpu *c, uint64_t addr) {
     const GameLibTables *t = gamelib_tables();
     for (uint32_t m = 0; t && m < t->nmods; m++) {
         const GameLibModule *md = &t->mods[m];

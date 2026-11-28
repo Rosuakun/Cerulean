@@ -11,7 +11,7 @@ import android.opengl.GLES20;
 import android.os.Build;
 
 /**
- * Whether the device has an Arm Mali GPU, which the game's renderer does not support: the picker and the setup screen
+ * Whether the device has an Arm Mali GPU, whose support is preliminary: the picker and the setup screen
  * warn (and let the player go on). The GPU is asked through a throwaway OpenGL ES context (its GL_VENDOR "ARM" and
  * GL_RENDERER "Mali-..." are the same GPU Vulkan reports as vendor 0x13B5), once per system build (cached).
  *
@@ -30,7 +30,7 @@ final class GpuCheck {
         if (prefs.contains(key)) return prefs.getBoolean(key, false);
         String[] gpu = query();
         boolean mali = gpu != null && ("ARM".equalsIgnoreCase(gpu[0].trim()) || gpu[1].toLowerCase(java.util.Locale.ROOT).contains("mali"));
-        android.util.Log.i("LGPE", "GPU: " + (gpu != null ? gpu[0] + " / " + gpu[1] : "unknown") + (mali ? " (Mali: not supported)" : ""));
+        android.util.Log.i("LGPE", "GPU: " + (gpu != null ? gpu[0] + " / " + gpu[1] : "unknown") + (mali ? " (Mali: preliminary support)" : ""));
         if (gpu != null) prefs.edit().putBoolean(key, mali).apply();
         return mali;
     }

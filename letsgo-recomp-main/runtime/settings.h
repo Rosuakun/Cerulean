@@ -103,6 +103,8 @@ typedef struct {
                          // no battle has a time limit. Cerulean's "Traditional Wild Battle Mode" (runtime/cerulean.c)
     bool traditional_catch;  // with wild_battle: catching from the battle menu (a ball or berry, no aiming mini-game;
                              // L9-WILD-BATTLE-PLAN.md stages C-E). Cerulean's "Traditional Catching Mode"
+    bool better_chaining;  // a catch combo's extra shiny rolls on every spawn of the chained species, not only the
+                           // next one (runtime/hle/chaining.c, read live). Cerulean's "Better Chaining"
     bool handheld;       // Cerulean's profile (larecomp.ini "profile = docked | handheld"): the game is told it runs
                          // handheld (runtime/services/am.c operation / performance mode) and the render resolution's base
                          // is the handheld screen's 720 lines instead of the display's (runtime/nvn/output_scale.c)

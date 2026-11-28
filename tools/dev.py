@@ -1,6 +1,6 @@
 """LGPE Port developer commands: build, install, run and drive the game on a device.
 
-Usage (from anywhere):  py -3 S:/LGPE-Port/tools/dev.py <command> [options]
+Usage (from anywhere):  py -3 <repo>/tools/dev.py <command> [options]
 
   kit            Build the on-device setup kit (compiler, Python, generator; tools/android_kit.py).
   runtime        kit, then configure and build liblgpe.so (and the setup's helper programs) with the NDK.
@@ -19,14 +19,21 @@ Folders: LGPE_WORK (default <repo>/work) holds the dependencies (android-deps, g
 generated sources); LGPE_OUT (default LGPE_WORK) is where builds go (runtime build tree, native libraries, kit, APKs),
 so a second checkout (a git worktree) can share the dependencies and build somewhere of its own.
 
+Tools (key: environment variable): ndk: LGPE_NDK, sdk: LGPE_SDK, adb: LGPE_ADB, ninja: LGPE_NINJA, gradle: LGPE_GRADLE,
+cmake: LGPE_CMAKE, jdk: LGPE_JDK, sdl: LGPE_SDL (SDL's sources). A tool without its variable is read from
+LGPE_WORK/dev-paths.json ({"ndk": "...", ...}; untracked), then from ANDROID_NDK_HOME, ANDROID_HOME, JAVA_HOME and
+PATH; sdl defaults to LGPE_WORK/android-deps/SDL.
+
 The device is the first `adb devices` entry whose model matches --model (default Retroid_Pocket_6),
 or --serial / LGPE_SERIAL when given. Every adb call uses -s.
 """
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -38,13 +45,6 @@ import build_android_gamelib  # noqa: E402  (the game library: its id, flags and
 
 WORK = Path(os.environ.get('LGPE_WORK') or ROOT / 'work')
 OUT = Path(os.environ.get('LGPE_OUT') or WORK)
-TOOLS = Path('S:/Engage-Port')
-NDK = TOOLS / 'android-ndk-r30'
-ADB = TOOLS / 'platform-tools/adb.exe'
-NINJA = TOOLS / 'ninja-win/ninja.exe'
-GRADLE = TOOLS / 'gradle/gradle-8.14.3/bin/gradle.bat'
-CMAKE = Path('C:/Program Files/CMake/bin/cmake.exe')
-SDL = TOOLS / 'somniel/third_party/SDL'
 DEPS = WORK / 'android-deps'
 RUNTIME_BUILD = OUT / 'android-runtime33'
 NATIVE_OUT = OUT / 'android-native'
@@ -62,12 +62,30 @@ TITLES = {'pikachu': 0, 'eevee': 1}  # picker button order
 GAMELIB = {
     'pikachu': {'generated': 'pikachu/generated-android-low', 'output': 'pikachu/android-arm64-low',
                 'exefs': 'pikachu/exefs'},
+    # (as tools/pc_setup/cerulean_setup.py --out work --keep-build lays it out)
+    'eevee': {'generated': 'build/eevee/generated', 'output': 'build/eevee/lib', 'exefs': 'eevee/exefs'},
 }
 # A trial build beside the default one: LGPE_GAMELIB_OUT=<folder under work/<title>> and LGPE_GAMELIB_CFLAGS=<extra
 # compiler flags> (set both for gamelib, push-gamelib and runtime: the runtime is built for that library's id).
 if os.environ.get('LGPE_GAMELIB_OUT'):
     for _t, _g in GAMELIB.items():
         _g['output'] = f"{_t}/{os.environ['LGPE_GAMELIB_OUT']}"
+
+
+def tool(key):
+    """Where a tool is on this PC (the module's docstring has the order)."""
+    value = os.environ.get(f'LGPE_{key.upper()}')
+    config = WORK / 'dev-paths.json'
+    if not value and config.is_file():
+        value = json.loads(config.read_text(encoding='utf-8-sig')).get(key)
+    if not value:
+        usual = {'ndk': 'ANDROID_NDK_HOME', 'sdk': 'ANDROID_HOME', 'jdk': 'JAVA_HOME'}.get(key)
+        value = os.environ.get(usual) if usual else shutil.which(key)
+    if not value and key == 'sdl':
+        value = DEPS / 'SDL'
+    if not value:
+        sys.exit(f'{key} not found: set LGPE_{key.upper()}, or "{key}" in {config}')
+    return Path(value)
 
 
 def run(cmd, **kw):
@@ -81,7 +99,7 @@ def run(cmd, **kw):
 def serial(args):
     if args.serial:
         return args.serial
-    out = subprocess.run([str(ADB), 'devices', '-l'], capture_output=True, text=True).stdout
+    out = subprocess.run([str(tool('adb')), 'devices', '-l'], capture_output=True, text=True).stdout
     for line in out.splitlines()[1:]:
         if ' device ' in line and f'model:{args.model}' in line:
             return line.split()[0]
@@ -90,7 +108,7 @@ def serial(args):
 
 def adb(args, *cmd, **kw):
     env = dict(os.environ, MSYS_NO_PATHCONV='1')
-    return run([ADB, '-s', serial(args), *cmd], env=env, **kw)
+    return run([tool('adb'), '-s', serial(args), *cmd], env=env, **kw)
 
 
 def gamelib_cflags():
@@ -110,20 +128,21 @@ def gamelib_unoptimized():
 
 
 def cmd_kit(args):
-    android_kit.build(ndk=NDK, out=KIT_OUT, clang_cache=CLANG_CACHE, python_package=PYTHON_PACKAGE)
+    android_kit.build(ndk=tool('ndk'), out=KIT_OUT, clang_cache=CLANG_CACHE, python_package=PYTHON_PACKAGE)
 
 
 def cmd_runtime(args):
     cmd_kit(args)
     library_id = gamelib_id()
     print(f'game library id {library_id}', flush=True)
+    cmake, ninja, ndk = tool('cmake'), tool('ninja'), tool('ndk')
     if True:  # (re)configure every time: cheap, and keeps cache paths current
-        run([CMAKE, '-S', ROOT / 'android', '-B', RUNTIME_BUILD, '-G', 'Ninja',
-             f'-DCMAKE_MAKE_PROGRAM={NINJA}',
-             f'-DCMAKE_TOOLCHAIN_FILE={NDK}/build/cmake/android.toolchain.cmake',
+        run([cmake, '-S', ROOT / 'android', '-B', RUNTIME_BUILD, '-G', 'Ninja',
+             f'-DCMAKE_MAKE_PROGRAM={ninja.as_posix()}',
+             f'-DCMAKE_TOOLCHAIN_FILE={ndk.as_posix()}/build/cmake/android.toolchain.cmake',
              '-DANDROID_ABI=arm64-v8a', '-DANDROID_PLATFORM=android-33', '-DANDROID_STL=c++_shared',
              '-DCMAKE_BUILD_TYPE=RelWithDebInfo',
-             f'-DLGPE_PYTHON={sys.executable}', f'-DLGPE_SDL={SDL}', f'-DLGPE_NATIVE_OUTPUT={NATIVE_OUT}',
+             f'-DLGPE_PYTHON={sys.executable}', f'-DLGPE_SDL={tool("sdl").as_posix()}', f'-DLGPE_NATIVE_OUTPUT={NATIVE_OUT}',
              f'-DLGPE_FFMPEG={DEPS}/ffmpeg', f'-DLGPE_VMA={DEPS}/VulkanMemoryAllocator-3.3.0',
              f'-DLGPE_SHADERC_INCLUDE={DEPS}/shaderc-source/libshaderc/include',
              f'-DLGPE_SHADERC_LIBRARY={DEPS}/shaderc-obj/local/arm64-v8a/libshaderc_combined.a',
@@ -133,7 +152,7 @@ def cmd_runtime(args):
              f'-DLGPE_GAMELIB_CFLAGS={gamelib_cflags()}',
              f'-DLGPE_GAMELIB_UNOPTIMIZED={gamelib_unoptimized()}',
              f'-DLGPE_GAMELIB_API={android_kit.GAMELIB_API}'])
-    run([CMAKE, '--build', RUNTIME_BUILD, '--target', 'lgpe', 'lgpe_python', 'lgpe_hactool', '-j', str(args.jobs)])
+    run([cmake, '--build', RUNTIME_BUILD, '--target', 'lgpe', 'lgpe_python', 'lgpe_hactool', '-j', str(args.jobs)])
 
 
 def runtime_gamelib_id():
@@ -147,27 +166,42 @@ def runtime_gamelib_id():
 
 
 def gradle_env():
-    jdk = next((TOOLS / 'jdk21').iterdir())
-    env = dict(os.environ, JAVA_HOME=str(jdk), ANDROID_HOME=str(TOOLS / 'android-sdk'),
+    jdk = tool('jdk')
+    env = dict(os.environ, JAVA_HOME=str(jdk), ANDROID_HOME=str(tool('sdk')),
                GRADLE_USER_HOME=str(WORK / 'gradle-home'))
     env['PATH'] = f'{jdk / "bin"};{env["PATH"]}'
     return env
 
 
+def release_version():
+    """versionName of android/app/build.gradle. whatsnew.txt, which goes out with a release, must be for it."""
+    m = re.search(r"versionName '([^']+)'", (ROOT / 'android/app/build.gradle').read_text(encoding='utf-8'))
+    if not m:
+        sys.exit('No versionName in android/app/build.gradle')
+    notes = ROOT / 'whatsnew.txt'
+    first = notes.read_text(encoding='utf-8-sig').split(chr(10), 1)[0].split() if notes.is_file() else []
+    if m[1] not in first:
+        sys.exit(f"Update whatsnew.txt for this release: its first line must name version {m[1]}")
+    return m[1]
+
+
 def cmd_apk(args):
-    props = [f'-PlgpeSdl={SDL.as_posix()}', f'-PlgpeNativeOutput={NATIVE_OUT.as_posix()}',
+    props = [f'-PlgpeSdl={tool("sdl").as_posix()}', f'-PlgpeNativeOutput={NATIVE_OUT.as_posix()}',
              f'-PlgpeKit={KIT_OUT.as_posix()}', f'-PlgpeBuildDir={GRADLE_BUILD.as_posix()}',
              f'-PlgpeGamelibId={runtime_gamelib_id()}']
     if runtime_gamelib_id() != gamelib_id():
         print('note: the generator or headers changed since the runtime was built; rebuild it for the current id', flush=True)
     if args.release:
+        version = release_version()
         if not SIGNING.is_file():
             sys.exit(f'No signing properties at {SIGNING} (set LGPE_SIGNING): storeFile, storePassword, keyAlias, keyPassword')
         props.append(f'-PlgpeSigning={SIGNING.as_posix()}')
-        props.append(f'-PlgpeNdk={NDK.as_posix()}')  # (stripped native libraries: half the APK's size)
+        props.append(f'-PlgpeNdk={tool("ndk").as_posix()}')  # (stripped native libraries: half the APK's size)
     task = ':app:assembleRelease' if args.release else ':app:assembleDebug'
-    run([GRADLE, '-p', ROOT / 'android', task, '--console=plain', *props], env=gradle_env())
+    run([tool('gradle'), '-p', ROOT / 'android', task, '--console=plain', *props], env=gradle_env())
     print(apk_path(args.release))
+    if args.release:
+        print(f'Publish: tag v{version}, assets: the APK (as Cerulean-{version}.apk) and whatsnew.txt')
 
 
 def apk_path(release=False):
@@ -182,8 +216,8 @@ def cmd_install(args):
 def cmd_gamelib(args):
     g = GAMELIB[args.title]
     cmd = [sys.executable, ROOT / 'tools/build_android_gamelib.py', WORK / g['generated'], WORK / g['output'],
-           '--exefs', WORK / g['exefs'], '--clang', NDK / 'toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe',
-           '--ninja', NINJA, '-j', str(args.jobs), '--api', str(android_kit.GAMELIB_API)]
+           '--exefs', WORK / g['exefs'], '--clang', tool('ndk') / 'toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe',
+           '--ninja', tool('ninja'), '-j', str(args.jobs), '--api', str(android_kit.GAMELIB_API)]
     if os.environ.get('LGPE_GAMELIB_CFLAGS'):
         cmd += [f'--cflags={os.environ["LGPE_GAMELIB_CFLAGS"]}']
     run(cmd)
@@ -210,8 +244,12 @@ def cmd_launch(args):
     cmd_stop(args)
     adb(args, 'shell', 'am', 'start', '-W', '-n', f'{PACKAGE}/.GamePickerActivity')
     time.sleep(1.5)
-    # The picker's buttons start at y=192 and are 111 px apart at 1920x1080.
-    adb(args, 'shell', 'input', 'tap', '960', str(192 + 111 * TITLES[args.title]))
+    # The picker is split down the middle at 1920x1080 (GamePickerView): a tap selects a game, a tap on the selected one
+    # starts it.
+    x = str(480 + 960 * TITLES[args.title])
+    adb(args, 'shell', 'input', 'tap', x, '540')
+    time.sleep(0.5)
+    adb(args, 'shell', 'input', 'tap', x, '540')
 
 
 def script_ms(tokens):
@@ -240,7 +278,7 @@ def cmd_press(args):
 def cmd_shot(args):
     out = Path(args.file) if args.file else WORK / 'scratch/shot.png'
     out.parent.mkdir(parents=True, exist_ok=True)
-    data = subprocess.run([str(ADB), '-s', serial(args), 'exec-out', 'screencap', '-p'], capture_output=True).stdout
+    data = subprocess.run([str(tool('adb')), '-s', serial(args), 'exec-out', 'screencap', '-p'], capture_output=True).stdout
     out.write_bytes(data)
     print(out)
 

@@ -982,7 +982,7 @@ NVN(nvnQueuePresentTexture) {
     }
     { extern void fps60_present(void); fps60_present(); }
     present_pace(w->interval);
-    if (i >= 0 && i < w->num) rt_present(HOST(NvnTexture, w->textures[i]));
+    if (i >= 0 && i < w->num) rt_present(HOST(NvnTexture, w->textures[i]), w->crop);
 }
 
 // ================================================================== small state objects

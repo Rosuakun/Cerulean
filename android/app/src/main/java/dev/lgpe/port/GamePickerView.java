@@ -25,12 +25,13 @@ import java.util.List;
  *
  * Touch: tap a slice to select it, tap it again to start, hold it to set the game up (again). Controller: left / right
  * (d-pad, stick, L / R) choose, A starts (A or B: the controller layout is a setting of the game, unknown here), X or
- * Y sets the selected game up.
+ * Y sets the selected game up. "Licenses" in the top right corner, or Select, shows the licenses.
  */
 final class GamePickerView extends View {
     interface Listener {
         void onChosen(Entry e);
         void onSetup(Entry e);  // set the game up from the player's files (again)
+        void onLicenses();
     }
 
     static final int PIKACHU = 0, EEVEE = 1;
@@ -70,7 +71,7 @@ final class GamePickerView extends View {
             sub = new Paint(Paint.ANTI_ALIAS_FLAG), mark = new Paint(Paint.ANTI_ALIAS_FLAG),
             line = new Paint(Paint.ANTI_ALIAS_FLAG), pill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path path = new Path(), shape = new Path();
-    private final RectF rect = new RectF();
+    private final RectF rect = new RectF(), licenses = new RectF();  // (licenses: the corner label's touch area)
 
     GamePickerView(Context c, List<Entry> games, int initial, Listener l) {
         super(c);
@@ -98,6 +99,7 @@ final class GamePickerView extends View {
     void setMessage(String m) { message = m; invalidate(); }
     void setBusy(boolean b) { busy = b; invalidate(); }
     int selected() { return sel; }
+    boolean busy() { return busy; }
 
     private void select(int i) {
         i = Math.max(0, Math.min(i, games.size() - 1));
@@ -206,6 +208,12 @@ final class GamePickerView extends View {
             edge.setStrokeWidth(Math.max(3f, h * 0.012f));
             c.drawPath(path, edge);
         }
+        // the licenses label, in the top right corner
+        float ls = h * 0.032f, inset = h * 0.04f;
+        sub.setTextSize(ls);
+        float lw = sub.measureText("Licenses");
+        licenses.set(w - lw - 2 * inset, 0, w, ls + 2 * inset);  // (wider than the text, for a finger)
+        c.drawText("Licenses", licenses.centerX(), inset + ls, sub);
         // the message line, on a dark pill at the bottom
         String m = message;
         if (m != null && !m.isEmpty()) {
@@ -303,6 +311,12 @@ final class GamePickerView extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
+        if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) downOnLicenses = licenses.contains(ev.getX(), ev.getY());
+        if (downOnLicenses) {  // (the corner is not part of the slice under it)
+            if (ev.getActionMasked() == MotionEvent.ACTION_UP && licenses.contains(ev.getX(), ev.getY()) && !busy)
+                listener.onLicenses();
+            return true;
+        }
         int i = sliceAt(ev.getX(), ev.getY());
         if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
             longPressed = false;
@@ -317,7 +331,7 @@ final class GamePickerView extends View {
         }
         return true;
     }
-    private boolean downOnSelected;
+    private boolean downOnSelected, downOnLicenses;
 
     /** Keys from the activity. True when used. */
     boolean key(KeyEvent e) {
@@ -333,6 +347,9 @@ final class GamePickerView extends View {
             return true;
         case KeyEvent.KEYCODE_BUTTON_X: case KeyEvent.KEYCODE_BUTTON_Y:
             if (e.getRepeatCount() == 0 && !busy && !games.isEmpty()) listener.onSetup(games.get(sel));
+            return true;
+        case KeyEvent.KEYCODE_BUTTON_SELECT:
+            if (e.getRepeatCount() == 0 && !busy) listener.onLicenses();
             return true;
         default:
             return false;

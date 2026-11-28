@@ -4,7 +4,7 @@
 #   sh tools/abrun.sh <property> <value> [<value> ...]      e.g. sh tools/abrun.sh debug.lgpe.dynubo 0 1 0 1
 # A value of - leaves the property empty (the default). Needs debug.lgpe.fps / framecsv set beforehand.
 cd "$(dirname "$0")/.." || exit 1
-A=${LGPE_ADB:-/s/Engage-Port/platform-tools/adb.exe}
+A=$(py -3 -c "import sys; sys.path.insert(0, 'tools'); from dev import tool; print(tool('adb').as_posix())") || exit 1
 S=$(py -3 -c "import sys; sys.path.insert(0, 'tools'); from framestats import serial; print(serial(None))")
 prop=$1; shift
 for v in "$@"; do

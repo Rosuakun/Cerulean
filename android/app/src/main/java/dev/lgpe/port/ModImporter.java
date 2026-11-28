@@ -70,6 +70,22 @@ final class ModImporter {
 
     static File modsDir(Context ctx) { return new File(ctx.getFilesDir(), "mods"); }
 
+    /** The mods switched on, in order (larecomp.ini "mod", written by the sidebar). */
+    static List<String> active(Context ctx) {
+        List<String> out = new ArrayList<>();
+        try (java.io.BufferedReader r = new java.io.BufferedReader(
+                 new java.io.FileReader(new File(ctx.getFilesDir(), "larecomp.ini")))) {
+            for (String l; (l = r.readLine()) != null; ) {
+                l = l.trim();
+                if (!l.startsWith("mod") || !l.substring(3).trim().startsWith("=")) continue;
+                out.clear();  // (a later line wins, as in the runtime's settings)
+                for (String m : l.substring(l.indexOf('=') + 1).split("\\|"))
+                    if (!m.trim().isEmpty()) out.add(m.trim());
+            }
+        } catch (IOException ignored) { }  // (no settings yet: nothing is on)
+        return out;
+    }
+
     static List<Installed> installed(Context ctx) {
         List<Installed> out = new ArrayList<>();
         File[] dirs = modsDir(ctx).listFiles();
