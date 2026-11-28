@@ -1,0 +1,92 @@
+--- a/main.c
++++ b/main.c
+@@ -4,6 +4,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <strings.h>
++#include <stdint.h>
+ #include "types.h"
+ #include "utils.h"
+ #include "settings.h"
+@@ -15,6 +16,7 @@
+ #include "packages.h"
+ #include "nso.h"
+ #include "save.h"
++#include "lgpe_open.h"
+ 
+ static const char *prog_name = "hactool";
+ 
+@@ -62,6 +64,7 @@ static void usage(void) {
+         "                         Supported types are integers 0-9 or [program, meta, control, manual, data, publicdata].\n"
+         "  --appendsectypes   Append a section type string to section paths.\n"
+         "  --suppresskeys     Suppress output of decrypted keys.\n"
++        "  --titlekeys=file   Load title keys from file instead of the default title.keys.\n"
+         "NPDM options:\n"
+         "  --json=file        Specify file path for saving JSON representation of program permissions to.\n"
+         "KIP1 options:\n"
+@@ -118,6 +121,7 @@ int main(int argc, char **argv) {
+     hactool_ctx_t base_ctx; /* Context for base NCA, if used. */
+     nca_ctx_t nca_ctx;
+     char input_name[0x200];
++    const char *titlekeys_name = NULL;
+     filepath_t keypath;
+ 
+     prog_name = (argc < 1) ? "hactool" : argv[0];
+@@ -193,6 +197,7 @@ int main(int argc, char **argv) {
+             {"xcontenttype", 1, NULL, 42},
+             {"appendsectypes", 0, NULL, 43},
+             {"suppresskeys", 0, NULL, 44},
++            {"titlekeys", 1, NULL, 60},
+             {NULL, 0, NULL, 0},
+         };
+ 
+@@ -369,7 +374,8 @@ int main(int argc, char **argv) {
+                     return EXIT_FAILURE;
+                 }
+                 nca_ctx.tool_ctx->base_file_type = BASEFILE_FAKE;
+-                nca_ctx.tool_ctx->base_file++; /* Guarantees base_file != NULL. I'm so sorry. */
++                /* Guarantees base_file != NULL. I'm so sorry. (LGPE: FILE is opaque in bionic: no ++ on it) */
++                nca_ctx.tool_ctx->base_file = (FILE *)((uintptr_t)nca_ctx.tool_ctx->base_file + 1);
+                 break;
+             case 32:
+                 tool_ctx.action |= ACTION_ONLYUPDATEDROMFS;
+@@ -438,6 +444,9 @@ int main(int argc, char **argv) {
+             case 44:
+                 nca_ctx.tool_ctx->settings.suppress_keydata_output = 1;
+                 break;
++            case 60:
++                titlekeys_name = optarg;
++                break;
+             default:
+                 usage();
+                 return EXIT_FAILURE;
+@@ -447,7 +456,11 @@ int main(int argc, char **argv) {
+     /* Try to populate default keyfile. */
+     FILE *keyfile = NULL;
+     if (keypath.valid == VALIDITY_VALID) {
++#ifdef _WIN32
+         keyfile = os_fopen(keypath.os_path, OS_MODE_READ);
++#else
++        keyfile = lgpe_fopen(keypath.os_path, OS_MODE_READ);
++#endif
+     }
+     FILE *homekeyfile = open_key_file((tool_ctx.action & ACTION_DEV) ? "dev" : "prod");
+     if (homekeyfile == NULL) {
+@@ -472,7 +485,7 @@ int main(int argc, char **argv) {
+     }
+ 
+     /* Try to load titlekeys. */
+-    FILE *titlekeyfile = open_key_file("title");
++    FILE *titlekeyfile = titlekeys_name != NULL ? lgpe_fopen(titlekeys_name, "rb") : open_key_file("title");
+     if (titlekeyfile != NULL) {
+         extkeys_parse_titlekeys(&tool_ctx.settings, titlekeyfile);
+     }
+@@ -507,7 +520,7 @@ int main(int argc, char **argv) {
+         return EXIT_SUCCESS;
+     }
+ 
+-    if ((tool_ctx.file = fopen(input_name, "rb")) == NULL && tool_ctx.file_type != FILETYPE_BOOT0) {
++    if ((tool_ctx.file = lgpe_fopen(input_name, "rb")) == NULL && tool_ctx.file_type != FILETYPE_BOOT0) {
+         fprintf(stderr, "unable to open %s: %s\n", input_name, strerror(errno));
+         return EXIT_FAILURE;
+     }

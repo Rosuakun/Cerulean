@@ -1,0 +1,79 @@
+plugins {
+    id 'com.android.application' version '8.13.0'
+}
+
+// From tools/dev.py: SDL's sources, the native libraries (runtime and the setup's programs), the setup kit
+// (tools/android_kit.py: the compiler, Python), the game library id the runtime loads, where to build.
+def sdl = providers.gradleProperty('lgpeSdl').get()
+def nativeOutput = providers.gradleProperty('lgpeNativeOutput').get()
+def kit = providers.gradleProperty('lgpeKit').get()
+def gamelibId = providers.gradleProperty('lgpeGamelibId').get()
+def buildDir = providers.gradleProperty('lgpeBuildDir').orNull
+// The NDK for stripping the native libraries (dev.py passes it for release builds; debug builds keep their symbols)
+def ndkDir = providers.gradleProperty('lgpeNdk').orNull
+if (buildDir) layout.buildDirectory.set(file(buildDir))
+
+// Release signing: an untracked properties file (storeFile - relative to the file -, storePassword, keyAlias,
+// keyPassword), named by the lgpeSigning property (dev.py apk --release). Nothing about the key is in the repository.
+def signingFile = providers.gradleProperty('lgpeSigning').orNull
+def signing = null
+if (signingFile) {
+    signing = new Properties()
+    file(signingFile).withInputStream { signing.load(it) }
+    for (k in ['storeFile', 'storePassword', 'keyAlias', 'keyPassword'])
+        if (!signing.getProperty(k)) throw new GradleException("${signingFile}: no ${k}")
+}
+
+android {
+    namespace 'dev.lgpe.port'
+    if (ndkDir) {
+        ndkPath ndkDir
+        def ndkProps = new Properties()
+        file("${ndkDir}/source.properties").withInputStream { ndkProps.load(it) }
+        ndkVersion ndkProps.getProperty('Pkg.Revision')
+    }
+    compileSdk 35
+    defaultConfig {
+        applicationId 'dev.lgpe.port'
+        minSdk 33
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+        ndk { abiFilters 'arm64-v8a' }
+        buildConfigField 'String', 'GAMELIB_ID', "\"${gamelibId}\""
+    }
+    buildFeatures { buildConfig true }
+    signingConfigs {
+        if (signing) {
+            release {
+                storeFile new File(file(signingFile).parentFile, signing.getProperty('storeFile'))
+                storePassword signing.getProperty('storePassword')
+                keyAlias signing.getProperty('keyAlias')
+                keyPassword signing.getProperty('keyPassword')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (signing) signingConfig signingConfigs.release
+        }
+    }
+    sourceSets.main {
+        java.srcDir file("${sdl}/android-project/app/src/main/java")
+        jniLibs.srcDirs file(nativeOutput), file("${kit}/jniLibs")
+        assets.srcDir file("${kit}/assets")
+    }
+    // (extracted at install: the setup's programs are run from the native library folder, and libadrenotools loads
+    // its hook libraries from there)
+    packaging { jniLibs { useLegacyPackaging true } }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// A release build is signed or not built.
+tasks.matching { it.name == 'assembleRelease' || it.name == 'packageRelease' }.configureEach {
+    doFirst { if (!signing) throw new GradleException('Release builds need -PlgpeSigning=<properties file> (tools/dev.py apk --release)') }
+}

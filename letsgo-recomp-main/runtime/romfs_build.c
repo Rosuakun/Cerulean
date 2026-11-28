@@ -1,0 +1,450 @@
+// RomFS image builder (romfs_build.h). Layout as the game's own image: a 0x50-byte header, file data
+// from 0x200 (each file 16-byte aligned), then the directory hash table, directory entries, file hash table and file
+// entries. Entries are found by hash (the game's RomFS code walks the tables itself), so the order inside them only
+// has to be consistent: directories and files are sorted by name, children before siblings' children.
+#include "romfs_build.h"
+
+#include "platform.h"  // (Windows: POSIX mkdir)
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#endif
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+#define ROMFS_GAME_FILES 27818  // (Eevee 1.0.0 and 1.0.2, Pikachu 1.0.0: counted)
+#define ROMFS_MIN_FILES 27000
+#define EMPTY 0xFFFFFFFFu
+#define DATA_START 0x200u
+
+typedef struct Dir Dir;
+typedef struct {
+    char *name, *path;  // (path: in the FileSource)
+    uint64_t size, data_off;
+    uint32_t off;  // entry offset in the file table
+    Dir *parent;
+} File;
+struct Dir {
+    char *name, *path;
+    Dir *parent;
+    Dir **dirs;
+    File **files;
+    int ndirs, nfiles;
+    uint32_t off;  // entry offset in the directory table
+};
+
+static int by_name_dir(const void *a, const void *b) { return strcmp((*(Dir *const *)a)->name, (*(Dir *const *)b)->name); }
+static int by_name_file(const void *a, const void *b) { return strcmp((*(File *const *)a)->name, (*(File *const *)b)->name); }
+
+// ------------------------------------------------------------------ the folder on disk as a FileSource
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+static const char *dir_path(void *ctx, const char *rel, char *buf, size_t n) {
+    if ((size_t)snprintf(buf, n, "%s%s%s", (const char *)ctx, rel[0] ? "/" : "", rel) >= n) return NULL;
+    return buf;
+}
+static bool dir_list(void *ctx, const char *rel, bool (*each)(void *arg, const FileEntry *e), void *arg) {
+    char p[4096];
+    if (!dir_path(ctx, rel, p, sizeof p)) return false;
+    DIR *d = opendir(p);
+    if (!d) return false;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char c[4096];
+        struct stat st;
+        if ((size_t)snprintf(c, sizeof c, "%s/%s", p, e->d_name) >= sizeof c || stat(c, &st) != 0) continue;
+        if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) continue;
+        FileEntry fe = {e->d_name, S_ISDIR(st.st_mode), S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size};
+        if (!each(arg, &fe)) break;
+    }
+    closedir(d);
+    return true;
+}
+static int dir_open(void *ctx, const char *rel) {
+    char p[4096];
+    return dir_path(ctx, rel, p, sizeof p) ? open(p, O_RDONLY | O_CLOEXEC | O_BINARY) : -1;
+}
+FileSource romfs_dir_source(const char *root) {
+    FileSource s = {(void *)root, dir_list, dir_open, dir_path};
+    return s;
+}
+
+// ------------------------------------------------------------------ the tree
+typedef struct { FileEntry *e; int n, cap; } Listing;
+static bool collect(void *arg, const FileEntry *e) {
+    Listing *l = arg;
+    if (l->n == l->cap) l->e = realloc(l->e, sizeof *l->e * (l->cap = l->cap ? l->cap * 2 : 32));
+    l->e[l->n] = *e;
+    l->e[l->n++].name = strdup(e->name);
+    return true;
+}
+
+static char *join(const char *rel, const char *name) {
+    size_t n = strlen(rel) + strlen(name) + 2;
+    char *p = malloc(n);
+    snprintf(p, n, "%s%s%s", rel, rel[0] ? "/" : "", name);
+    return p;
+}
+
+static Dir *scan(const FileSource *src, const char *rel, const char *name, Dir *parent, int depth) {
+    Listing l = {0};
+    if (depth > 32 || !src->list(src->ctx, rel, collect, &l)) return NULL;
+    Dir *dir = calloc(1, sizeof *dir);
+    dir->name = strdup(name), dir->path = strdup(rel), dir->parent = parent;
+    int cd = 0, cf = 0;
+    for (int i = 0; i < l.n; i++) {
+        FileEntry *e = &l.e[i];
+        if (e->name[0] == '.') continue;  // (".", "..", and hidden files such as .DS_Store aren't the game's)
+        char *p = join(rel, e->name);
+        if (e->dir) {
+            Dir *c = scan(src, p, e->name, dir, depth + 1);
+            free(p);
+            if (!c) continue;
+            if (dir->ndirs == cd) dir->dirs = realloc(dir->dirs, sizeof *dir->dirs * (cd = cd ? cd * 2 : 8));
+            dir->dirs[dir->ndirs++] = c;
+        } else {
+            File *f = calloc(1, sizeof *f);
+            f->name = strdup(e->name), f->path = p, f->size = e->size, f->parent = dir;
+            if (dir->nfiles == cf) dir->files = realloc(dir->files, sizeof *dir->files * (cf = cf ? cf * 2 : 16));
+            dir->files[dir->nfiles++] = f;
+        }
+    }
+    for (int i = 0; i < l.n; i++) free((char *)l.e[i].name);
+    free(l.e);
+    if (dir->ndirs) qsort(dir->dirs, dir->ndirs, sizeof *dir->dirs, by_name_dir);
+    if (dir->nfiles) qsort(dir->files, dir->nfiles, sizeof *dir->files, by_name_file);
+    return dir;
+}
+
+static void free_tree(Dir *d) {
+    if (!d) return;
+    for (int i = 0; i < d->ndirs; i++) free_tree(d->dirs[i]);
+    for (int i = 0; i < d->nfiles; i++) free(d->files[i]->name), free(d->files[i]->path), free(d->files[i]);
+    free(d->dirs), free(d->files), free(d->name), free(d->path), free(d);
+}
+
+// flat lists, in table order
+typedef struct { Dir **dirs; File **files; int nd, nf, cd, cf; } Lists;
+static void flatten(Dir *d, Lists *l) {
+    for (int i = 0; i < d->nfiles; i++) {
+        if (l->nf == l->cf) l->files = realloc(l->files, sizeof *l->files * (l->cf = l->cf ? l->cf * 2 : 256));
+        l->files[l->nf++] = d->files[i];
+    }
+    for (int i = 0; i < d->ndirs; i++) {
+        if (l->nd == l->cd) l->dirs = realloc(l->dirs, sizeof *l->dirs * (l->cd = l->cd ? l->cd * 2 : 64));
+        l->dirs[l->nd++] = d->dirs[i];
+    }
+    for (int i = 0; i < d->ndirs; i++) flatten(d->dirs[i], l);
+}
+
+// the RomFS name hash and bucket count (as the game's RomFS code computes them)
+static uint32_t name_hash(uint32_t parent, const char *name) {
+    uint32_t h = parent ^ 123456789u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) h = ((h >> 5) | (h << 27)) ^ *p;
+    return h;
+}
+static uint32_t bucket_count(uint32_t n) {
+    if (n < 3) return 3;
+    if (n < 19) return n | 1;
+    uint32_t c = n;
+    while (c % 2 == 0 || c % 3 == 0 || c % 5 == 0 || c % 7 == 0 || c % 11 == 0 || c % 13 == 0 || c % 17 == 0) c++;
+    return c;
+}
+
+static uint32_t align4(uint32_t x) { return (x + 3) & ~3u; }
+static uint64_t align16(uint64_t x) { return (x + 15) & ~15ull; }
+static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+
+uint64_t romfs_dir_bytes(const char *dir) {
+    FileSource src = romfs_dir_source(dir);
+    Dir *t = scan(&src, "", "", NULL, 0);
+    if (!t) return 0;
+    Lists l = {0};
+    flatten(t, &l);
+    uint64_t n = 0;
+    for (int i = 0; i < l.nf; i++) n += l.files[i]->size;
+    free(l.dirs), free(l.files);
+    free_tree(t);
+    return n;
+}
+
+// (a short read is an error: the file changed or its storage went away)
+static bool read_full(int fd, uint8_t *buf, size_t n) {
+    while (n) {
+        ssize_t got = read(fd, buf, n);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        buf += got, n -= (size_t)got;
+    }
+    return true;
+}
+
+static bool copy_data(FILE *out, const FileSource *src, const char *rel, uint64_t size, uint8_t *buf, size_t bufsize,
+                      uint64_t *done, uint64_t total, RomfsProgress progress) {
+    int fd = src->open(src->ctx, rel);
+    if (fd < 0) return false;
+    uint64_t left = size;
+    bool ok = true;
+    while (ok && left) {
+        size_t want = left < bufsize ? (size_t)left : bufsize;
+        ok = read_full(fd, buf, want) && fwrite(buf, 1, want, out) == want;
+        left -= want;
+        *done += want;
+        if (ok && progress && !progress(*done, total)) ok = false;
+    }
+    close(fd);
+    return ok;
+}
+
+bool romfs_build(const FileSource *src, const char *dir, const char *out_path, RomfsProgress progress, char *why,
+                 size_t why_size) {
+    #define FAIL(...) do { if (why) snprintf(why, why_size, __VA_ARGS__); goto fail; } while (0)
+    bool ok = false;
+    FILE *out = NULL;
+    uint8_t *dtab = NULL, *ftab = NULL, *buf = NULL;
+    uint32_t *dbuckets = NULL, *fbuckets = NULL;
+    Lists l = {0};
+    Dir *root = scan(src, dir, "", NULL, 0);
+    if (!root) FAIL("can't read %s", dir[0] ? dir : "the folder");
+    // table order: root, then each directory's subdirectories as flatten() lists them; files likewise
+    if (l.nd == l.cd) l.dirs = realloc(l.dirs, sizeof *l.dirs * (l.cd = 64));
+    l.dirs[l.nd++] = root;
+    flatten(root, &l);
+    if (!l.nf) FAIL("no files in %s", dir);
+
+    // entry offsets
+    uint32_t dsize = 0, fsize = 0;
+    for (int i = 0; i < l.nd; i++) l.dirs[i]->off = dsize, dsize += 0x18 + align4((uint32_t)strlen(l.dirs[i]->name));
+    for (int i = 0; i < l.nf; i++) l.files[i]->off = fsize, fsize += 0x20 + align4((uint32_t)strlen(l.files[i]->name));
+    // file data offsets (relative to the data start), each 16-byte aligned
+    uint64_t data = 0, total = 0;
+    for (int i = 0; i < l.nf; i++) {
+        data = align16(data);
+        l.files[i]->data_off = data;
+        data += l.files[i]->size;
+        total += l.files[i]->size;
+    }
+
+    uint32_t nbd = bucket_count((uint32_t)l.nd), nbf = bucket_count((uint32_t)l.nf);
+    dbuckets = malloc(4 * nbd), fbuckets = malloc(4 * nbf);
+    for (uint32_t i = 0; i < nbd; i++) dbuckets[i] = EMPTY;
+    for (uint32_t i = 0; i < nbf; i++) fbuckets[i] = EMPTY;
+    dtab = calloc(1, dsize), ftab = calloc(1, fsize);
+    for (int i = 0; i < l.nd; i++) {
+        Dir *d = l.dirs[i];
+        uint8_t *e = dtab + d->off;
+        uint32_t parent = d->parent ? d->parent->off : 0, nl = (uint32_t)strlen(d->name);
+        uint32_t sib = EMPTY;
+        if (d->parent)
+            for (int k = 0; k + 1 < d->parent->ndirs; k++)
+                if (d->parent->dirs[k] == d) sib = d->parent->dirs[k + 1]->off;
+        uint32_t h = name_hash(parent, d->name) % nbd;
+        put32(e, parent);
+        put32(e + 4, sib);
+        put32(e + 8, d->ndirs ? d->dirs[0]->off : EMPTY);
+        put32(e + 12, d->nfiles ? d->files[0]->off : EMPTY);
+        put32(e + 16, dbuckets[h]);
+        put32(e + 20, nl);
+        memcpy(e + 0x18, d->name, nl);
+        dbuckets[h] = d->off;
+    }
+    for (int i = 0; i < l.nf; i++) {
+        File *f = l.files[i];
+        uint8_t *e = ftab + f->off;
+        uint32_t nl = (uint32_t)strlen(f->name), sib = EMPTY;
+        for (int k = 0; k + 1 < f->parent->nfiles; k++)
+            if (f->parent->files[k] == f) sib = f->parent->files[k + 1]->off;
+        uint32_t h = name_hash(f->parent->off, f->name) % nbf;
+        put32(e, f->parent->off);
+        put32(e + 4, sib);
+        put64(e + 8, f->data_off);
+        put64(e + 16, f->size);
+        put32(e + 24, fbuckets[h]);
+        put32(e + 28, nl);
+        memcpy(e + 0x20, f->name, nl);
+        fbuckets[h] = f->off;
+    }
+
+    // header: tables after the file data (4-byte aligned)
+    uint64_t dhash_off = (DATA_START + data + 3) & ~3ull;
+    uint64_t dmeta_off = dhash_off + 4ull * nbd, fhash_off = dmeta_off + dsize, fmeta_off = fhash_off + 4ull * nbf;
+    uint8_t hdr[DATA_START] = {0};
+    uint64_t hv[10] = {0x50, dhash_off, 4ull * nbd, dmeta_off, dsize, fhash_off, 4ull * nbf, fmeta_off, fsize, DATA_START};
+    memcpy(hdr, hv, sizeof hv);
+
+    out = fopen(out_path, "wb");
+    if (!out) FAIL("can't write %s", out_path);
+    if (fwrite(hdr, 1, DATA_START, out) != DATA_START) FAIL("write failed (disk full?)");
+    size_t bufsize = 4u << 20;
+    buf = malloc(bufsize);
+    uint64_t pos = 0, done = 0;
+    static const uint8_t zero[16];
+    for (int i = 0; i < l.nf; i++) {
+        File *f = l.files[i];
+        if (f->data_off > pos && fwrite(zero, 1, (size_t)(f->data_off - pos), out) != f->data_off - pos)
+            FAIL("write failed (disk full?)");
+        if (!copy_data(out, src, f->path, f->size, buf, bufsize, &done, total, progress)) FAIL("can't copy %s", f->path);
+        pos = f->data_off + f->size;
+    }
+    uint64_t tail = dhash_off - DATA_START - pos;
+    if (tail && fwrite(zero, 1, (size_t)tail, out) != tail) FAIL("write failed (disk full?)");
+    if (fwrite(dbuckets, 4, nbd, out) != nbd || fwrite(dtab, 1, dsize, out) != dsize ||
+        fwrite(fbuckets, 4, nbf, out) != nbf || fwrite(ftab, 1, fsize, out) != fsize)
+        FAIL("write failed (disk full?)");
+    if (fclose(out) != 0) { out = NULL; FAIL("write failed (disk full?)"); }
+    out = NULL;
+    ok = true;
+fail:
+    if (out) fclose(out);
+    if (!ok) remove(out_path);
+    free(buf), free(dtab), free(ftab), free(dbuckets), free(fbuckets), free(l.dirs), free(l.files);
+    free_tree(root);
+    return ok;
+    #undef FAIL
+}
+
+// ------------------------------------------------------------------ copying the player's folder
+static bool copy_file(const FileSource *src, const char *rel, const char *dst, uint64_t size, uint64_t *done,
+                      uint64_t total, RomfsProgress progress) {
+    remove(dst);
+    char path[4096];
+    const char *from = src->path ? src->path(src->ctx, rel, path, sizeof path) : NULL;
+#ifdef __APPLE__
+    if (from && clonefile(from, dst, 0) == 0) goto linked;  // (APFS: a copy-on-write clone, instant)
+#endif
+#ifdef _WIN32
+    if (from && CreateHardLinkA(dst, from, NULL)) goto linked;  // (same NTFS volume: a hard link)
+#else
+    if (from && link(from, dst) == 0) goto linked;  // (same volume: a hard link)
+#endif
+    {
+        int in = src->open(src->ctx, rel);
+        FILE *out = in >= 0 ? fopen(dst, "wb") : NULL;
+        bool ok = in >= 0 && out;
+        static uint8_t buf[1 << 20];
+        while (ok) {
+            ssize_t n = read(in, buf, sizeof buf);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) ok = false;
+            if (n <= 0) break;
+            if (fwrite(buf, 1, (size_t)n, out) != (size_t)n) ok = false;
+            *done += (uint64_t)n;
+            if (ok && progress && !progress(*done, total)) ok = false;
+        }
+        if (in >= 0) close(in);
+        if (out && fclose(out) != 0) ok = false;
+        if (!ok) remove(dst);
+        return ok;
+    }
+linked:
+    *done += size;
+    return progress ? progress(*done, total) : true;
+}
+
+static bool copy_dir(const FileSource *src, Dir *d, const char *dst, uint64_t *done, uint64_t total,
+                     RomfsProgress progress) {
+    mkdir(dst, 0755);
+    for (int i = 0; i < d->nfiles; i++) {
+        size_t n = strlen(dst) + strlen(d->files[i]->name) + 2;
+        char *p = malloc(n);
+        snprintf(p, n, "%s/%s", dst, d->files[i]->name);
+        bool ok = copy_file(src, d->files[i]->path, p, d->files[i]->size, done, total, progress);
+        free(p);
+        if (!ok) return false;
+    }
+    for (int i = 0; i < d->ndirs; i++) {
+        size_t n = strlen(dst) + strlen(d->dirs[i]->name) + 2;
+        char *p = malloc(n);
+        snprintf(p, n, "%s/%s", dst, d->dirs[i]->name);
+        bool ok = copy_dir(src, d->dirs[i], p, done, total, progress);
+        free(p);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool romfs_image_ok(const char *path, char *why, size_t why_size) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { snprintf(why, why_size, "can't open it"); return false; }
+    uint64_t h[10] = {0};
+    size_t n = fread(h, 1, sizeof h, f);
+    fseeko(f, 0, SEEK_END);
+    uint64_t size = (uint64_t)ftello(f);
+    fclose(f);
+    if (n == sizeof h && !memcmp(h, "IVFC", 4)) { snprintf(why, why_size, "an IVFC image, not a plain RomFS"); return false; }
+    if (n != sizeof h || h[0] != 0x50) { snprintf(why, why_size, "no RomFS header (%llu bytes)", (unsigned long long)size); return false; }
+    for (int i = 1; i < 9; i += 2)  // (dir hash, dir meta, file hash, file meta: offset and size, inside the file)
+        if (!h[i + 1] || h[i + 1] > (64ull << 20) || h[i] > size || h[i + 1] > size - h[i]) {
+            snprintf(why, why_size, "its tables point past its end (%llu bytes: cut short?)", (unsigned long long)size);
+            return false;
+        }
+    if (h[9] > size) { snprintf(why, why_size, "its data starts past its end (%llu bytes)", (unsigned long long)size); return false; }
+    // Files missing: the game reads a file whose open failed, without checking, and closes (issue #37: 19165 files; the
+    // whole game has 27818). The file table's entries: parent, sibling (u32), offset, size (u64), hash, name length (u32), name.
+    uint8_t *meta = malloc(h[8]);
+    f = meta ? fopen(path, "rb") : NULL;
+    bool got = f && fseeko(f, (off_t)h[7], SEEK_SET) == 0 && fread(meta, 1, h[8], f) == h[8];
+    if (f) fclose(f);
+    int nfiles = 0;
+    for (uint64_t o = 0; got && o + 0x20 <= h[8]; nfiles++) {
+        uint32_t len;
+        memcpy(&len, meta + o + 0x1C, 4);
+        o += 0x20 + ((len + 3ull) & ~3ull);
+    }
+    free(meta);
+    if (got && nfiles < ROMFS_MIN_FILES) { snprintf(why, why_size, "only %d files: the game has %d", nfiles, ROMFS_GAME_FILES); return false; }
+    return true;
+}
+
+bool romfs_copy(const FileSource *src, const char *rel, bool dir, const char *dst, RomfsProgress progress) {
+    uint64_t done = 0;
+    if (!dir) {
+        int fd = src->open(src->ctx, rel);
+        struct stat st;
+        bool got = fd >= 0 && fstat(fd, &st) == 0;
+        if (fd >= 0) close(fd);
+        return got && copy_file(src, rel, dst, (uint64_t)st.st_size, &done, (uint64_t)st.st_size, progress);
+    }
+    Dir *t = scan(src, rel, "", NULL, 0);
+    if (!t) return false;
+    Lists l = {0};
+    flatten(t, &l);
+    uint64_t total = 0;
+    for (int i = 0; i < l.nf; i++) total += l.files[i]->size;
+    bool ok = copy_dir(src, t, dst, &done, total, progress);
+    free(l.dirs), free(l.files);
+    free_tree(t);
+    return ok;
+}
+
+bool romfs_copy_tree(const char *src, const char *dst, RomfsProgress progress) {
+    FileSource s = romfs_dir_source(src);
+    return romfs_copy(&s, "", true, dst, progress);
+}
+
+bool romfs_copy_file(const char *src, const char *dst, RomfsProgress progress) {
+    // (the file's folder as the source, the file by its name)
+    char dir[4096];
+    snprintf(dir, sizeof dir, "%s", src);
+    char *s = strrchr(dir, '/'), *b = strrchr(dir, '\\');
+    if (b > s) s = b;
+    const char *name = src + (s ? s + 1 - dir : 0);
+    if (s) *s = 0;
+    else snprintf(dir, sizeof dir, ".");
+    FileSource fs = romfs_dir_source(dir);
+    return romfs_copy(&fs, name, false, dst, progress);
+}

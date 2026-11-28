@@ -1,0 +1,32 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-feature android:glEsVersion="0x00030000" android:required="false" />
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00403000"
+                  android:required="true" />
+    <!-- local wireless play over Wi-Fi (runtime/services/sockets.c, ldn.c) -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- the on-device game setup (SetupService): a foreground service that keeps the CPU awake while it compiles,
+         with its progress in a notification -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <application android:label="Cerulean" android:icon="@mipmap/ic_launcher" android:allowBackup="false"
+                 android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <activity android:name=".GameActivity" android:exported="false" android:process=":game"
+                  android:launchMode="singleTask"
+                  android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|uiMode|locale|layoutDirection|density|colorMode|fontScale|smallestScreenSize|touchscreen"
+                  android:screenOrientation="sensorLandscape" />
+        <activity android:name=".GamePickerActivity" android:exported="true" android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".SetupActivity" android:exported="false" android:launchMode="singleTop"
+                  android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|uiMode|smallestScreenSize"
+                  android:screenOrientation="sensorLandscape" />
+        <service android:name=".SetupService" android:exported="false" android:process=":setup"
+                 android:foregroundServiceType="dataSync" />
+    </application>
+</manifest>

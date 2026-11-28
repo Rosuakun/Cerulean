@@ -1,0 +1,17 @@
+# Game data, keys and anything derived from the user's dump: never committed.
+/work/
+/keys/
+/game_dump/
+*.xci
+*.nsp
+*.nca
+prod.keys
+title.keys
+# Third-party binaries and build output
+/hactool.exe
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+*.log
+__pycache__/
