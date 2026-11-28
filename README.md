@@ -14,7 +14,7 @@ Cerulean takes your own copy of Let's Go and turns its code into native ARM64 on
 emulated while you play. The world, battles, catching and menus run at 60 fps, and an option brings back traditional
 wild battles and capture mechanics.
 
-> **Status:** early, but playable. Tested on the Retroid Pocket 6 and AYN Thor (Adreno 740) and Retroid Pocket Duo (Adreno 722) with Pikachu 1.0.0. The game
+> **Status:** early, but playable. Tested on the Retroid Pocket 6 and AYN Thor (Adreno 740), Retroid Pocket Duo (Adreno 722), and Samsung Galaxy Tab A11+ (Mali-G615 MC2) with Pikachu 1.0.0. The game
 > hasn't been played from start to finish on it yet. Setup from an extracted folder has been tested on the device;
 > setup from an `.xci` / `.nsp` or a PC package has not yet. **Let's Go, Eevee! has had less testing than Pikachu version but should work** on Android, and the options below
 > marked "Pikachu" don't work on it.
